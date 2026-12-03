@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>RE-ADD Modeler</title>
-<meta name="description" content="RE-ADD Modeler in the browser: fit kinetic mechanisms with re-additions to time-course data using COPASI's optimization methods, and compare models with statistics and F-tests.">
+<meta name="description" content="RE-ADD Modeler in the browser: fit kinetic mechanisms with re-additions to time-course data using COPASI's optimization methods, compare models with statistics and F-tests, and estimate reaction orders from DPS and OFAT rates.">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%232153c2'/%3E%3Cpath d='M6 22 C10 22 11 10 16 10 S21 18 26 18' fill='none' stroke='white' stroke-width='2.5' stroke-linecap='round'/%3E%3Ccircle cx='9' cy='21' r='1.8' fill='white'/%3E%3Ccircle cx='16' cy='10' r='1.8' fill='white'/%3E%3Ccircle cx='23' cy='17' r='1.8' fill='white'/%3E%3C/svg%3E">
 <style>
 /* base reset */
@@ -105,7 +105,8 @@ main { max-width: 1480px; margin: 0 auto; padding-block: 16px 48px; padding-left
 .col { display: grid; gap: 16px; min-width: 0; }
 .bench.model { grid-template-columns: minmax(0, 1fr) minmax(320px, 440px); }
 .bench.results { grid-template-columns: minmax(260px, 330px) minmax(0, 1fr); }
-@media (max-width: 920px) { .bench, .bench.wide-left, .bench.model, .bench.results { grid-template-columns: minmax(0, 1fr); } }
+.bench.orders { grid-template-columns: minmax(320px, 400px) minmax(0, 1fr); }
+@media (max-width: 920px) { .bench, .bench.wide-left, .bench.model, .bench.results, .bench.orders { grid-template-columns: minmax(0, 1fr); } }
 .panel { background: var(--surface); border: 1px solid var(--rule); border-radius: 10px; min-width: 0; }
 .panel-h { display: flex; align-items: center; gap: 10px; padding: 12px 14px 10px; border-bottom: 1px solid var(--rule); flex-wrap: wrap; }
 .panel-h h2 { font-size: 15px; }
@@ -170,6 +171,14 @@ th { font-weight: 600; color: var(--ink-2); background: var(--surface-2); font-s
 td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; font-family: var(--font-mono); font-size: 12.5px; }
 tr:last-child td { border-bottom: 0; }
 tr.best td { background: var(--accent-soft); }
+tr.grp td { background: var(--surface-2); padding-top: 8px; }
+tr.pick { cursor: pointer; }
+tr.pick:hover td { background: var(--surface-2); }
+tr.pick.best:hover td { background: var(--accent-soft); }
+tr.muted td { color: var(--muted); }
+table.roles td { padding: 4px 10px; vertical-align: middle; }
+.small-input { min-height: 28px; padding: 3px 6px; font-size: 12.5px; }
+.cb { width: 16px; height: 16px; accent-color: var(--accent); }
 
 /* reaction editor */
 .rx { display: grid; grid-template-columns: 22px minmax(0, 1fr) 86px 86px 28px; gap: 6px; align-items: center; }

@@ -1,0 +1,29 @@
+[
+    [
+        {
+            "species": "ArBr",
+            "rct_volume_ml": 29.0,
+            "added_vol_ml": 0.65,
+            "mmol": 3.0,
+            "time_re_add": 43.5
+        }
+    ],
+    [
+        {
+            "species": "PhMgBr",
+            "rct_volume_ml": 29.65,
+            "added_vol_ml": 5.4,
+            "mmol": 5.4,
+            "time_re_add": 87.5
+        }
+    ],
+    [
+        {
+            "species": "Cat",
+            "rct_volume_ml": 35.05,
+            "added_vol_ml": 0.0,
+            "mmol": 0.03,
+            "time_re_add": 120.25
+        }
+    ]
+]

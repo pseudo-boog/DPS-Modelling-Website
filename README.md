@@ -19,6 +19,10 @@ then compare the mechanisms. Everything runs in your browser; your files are nev
 - **Results**: data vs. model with an error band, fitted constants, every reported fit (`k_result.csv`), model
   selection by BIC across all fitted mechanisms, per-file statistics (SSE, R², adjusted R², χ², reduced χ²) and
   F-tests against the mechanism named `base`.
+- **Orders**: reaction orders straight from the rates, with no mechanism (below). Uses the same files and re-additions.
+
+Runs with re-additions (DPS) and without (OFAT) both work everywhere: a file without additions is simulated without
+events, and the Orders tab pools such runs. A `Time`, `Time (min)`, ... column is taken as the time column.
 
 ## Model selection (BIC)
 The Results tab ranks every fitted mechanism by the Bayesian information criterion, BIC = k ln N − 2 ln L (lower wins):
@@ -31,8 +35,31 @@ The Results tab ranks every fitted mechanism by the Bayesian information criteri
 - ΔBIC to the best mechanism, BIC weights exp(−ΔBIC/2)/Σ, and the Kass & Raftery evidence scale (0–2 weak, 2–6
   positive, 6–10 strong, >10 very strong) are shown and saved as `results/model_selection.json`.
 - SSE always falls when a mechanism gains steps, so compare mechanisms with BIC (or the F-test), not SSE alone.
-- **Sessions**: *Save session* writes a zip with the desktop app's `output/<date>` layout (`time_courses/`, `models/`,
-  `results/`); *Open session* reads it back, or a zipped desktop `output/<date>` folder.
+
+## Orders (rate-law regression)
+Every interval between two samples that does not span an addition gives one rate, R = ±Δ[X]/Δt, and one equation
+ln R = ln k + Σ n_j ln[Y_j]. A DPS run (each addition changes the concentrations independently) or several OFAT runs
+pooled together (one k) over-determine the orders, which are fitted by least squares with standard errors:
+- **Rate law panel**: the species the rate is taken from (formed or consumed), and for every other species whether it
+  gets an order, counts towards an inhibitor [I], and whether its concentration is *measured* (mean of the two samples)
+  or *charged + additions* (first-row value, e.g. the catalyst loading, carried through every addition's dilution and
+  added amount, the same arithmetic as the model's events). Defaults: rate from the product, orders in the other
+  columns, [I] = the product.
+- **Models**: power law k Π[Y]ⁿ; × [I]ᵈ; and saturating inhibition k Π[Y]ⁿ / (1 + K[I]) (the minimum over K is found
+  by scanning K and solving the linear part exactly, so it is global; K → 0 and K → ∞ are reported as limits).
+  BIC = n ln(SSE/n) + p ln n compares the models within a data set; all models of a data set use the same intervals.
+- **Rate ratio** (DPS runs): the interval just before and just after each addition, ln(R₂/R₁) = Σ n ln(Y₂/Y₁),
+  solved exactly for as many additions as orders (least squares if more).
+- **Data sets**: by default runs with additions are fitted one by one and runs without additions are pooled. A
+  concentration that is constant in a data set (the catalyst of a single OFAT run) is reported as n/a, since its order
+  can't be separated from k. Intervals with a rate, measured concentration or [I] at or below the thresholds are left out.
+- Downloads `order_regression.csv` and `rate_intervals.csv` (also in the saved session's `results/`).
+- [I] is whatever species you pick: with the product standing in for a by-product formed with it, product and
+  by-product inhibition can't be told apart (an experiment with the by-product added can, via *charged + additions*).
+
+## Sessions
+*Save session* writes a zip with the desktop app's `output/<date>` layout (`time_courses/`, `models/`, `results/`);
+*Open session* reads it back, or a zipped desktop `output/<date>` folder.
 
 ## How it relates to the desktop app
 - Same model building (okin rules), same re-addition events, same COPASI fitting problem (initial values from the first
@@ -47,7 +74,9 @@ The Results tab ranks every fitted mechanism by the Bayesian information criteri
 
 ## Checks
 `node test/test_engine.mjs` compares against reference output of the real desktop app and COPASI in `test/ref/`
-(model text, simulations, COPASI's objective, statistics, F-tests). `node test/test_methods.mjs` runs every optimizer
+(model text, simulations, COPASI's objective, statistics, F-tests). `node test/test_orders.mjs` checks the Orders tab's
+rates, fits, standard errors, BIC and rate ratios against a numpy/scipy analysis of synthetic DPS and OFAT runs
+(`test/make_orders_ref.py`, `test/ref/orders/`). `node test/test_methods.mjs` runs every optimizer
 next to real COPASI's results; `copasi-wasm/xcheck.py` shows that, driven by COPASI's own objective, the compiled
 optimizers reproduce python-copasi 4.48 runs to 10 digits.
 

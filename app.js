@@ -1,5 +1,6 @@
 // RE-ADD Modeler (web) - user interface. Mirrors the desktop GUI's Data, Model and Results tabs.
 import * as E from "./engine.js";
+import * as O from "./orders.js";
 import { EXAMPLE } from "./example.js";
 import { METHODS, PARAMS, paramDefault, evaluationsPerRun, methodById, loadCopasiModule } from "./copasi.js";
 import { runJob } from "./runner.js";
@@ -58,7 +59,10 @@ const DEFAULT_SETTINGS = {
 const methodOf = (st) => methodById(st.method) || methodById("genetic_algorithm");
 /** The value (as typed) of COPASI option `name` of the selected method. */
 const optionText = (st, method, name) => { const v = st.mp && st.mp[method.id] && st.mp[method.id][name]; return v !== undefined ? v : String(paramDefault(method, name)); };
+const TABS = ["data", "model", "results", "orders"];
 const DEFAULT_REACTIONS = ["A + cat -> cat1", "cat1 + B -> cat2", "cat2 -> P + cat"];
+/** Orders tab settings; null / {} mean "the default for the loaded files". */
+const DEFAULT_ORDERS = { rate: null, roles: {}, each: null, pool: null, ...O.ORDER_DEFAULTS, sel: null, view: "time" };
 const emptyRows = (rx = DEFAULT_REACTIONS, n = 5) => {
   const rows = rx.map((r) => ({ rct: r, k: "", kN: "" }));
   while (rows.length < n) rows.push({ rct: "", k: "", kN: "" });
@@ -71,7 +75,7 @@ function newSession() {
     settings: { ...DEFAULT_SETTINGS }, toMatch: null, trainOff: [],
     editor: { name: "base", rows: emptyRows() },
     results: { model: null, file: null, errorPct: "2", sigma: "0.1", bicSigma: "", plotOff: [], statOff: [] },
-    plotOff: [], example: false, stamp: timeStamp(),
+    plotOff: [], example: false, stamp: timeStamp(), orders: { ...DEFAULT_ORDERS },
   };
 }
 
@@ -160,7 +164,7 @@ function serialize(S) {
     v: 1, example: S.example, stamp: S.stamp, selectedFile: S.selectedFile,
     files: S.files.map((f) => ({ id: f.id, name: f.name, csv: E.toCsv(f.table), deleted: f.deleted })),
     additions: S.additions, mechanisms: S.mechanisms, fits: S.fits, settings: S.settings, toMatch: S.toMatch, trainOff: S.trainOff,
-    editor: S.editor, results: S.results, plotOff: S.plotOff,
+    editor: S.editor, results: S.results, plotOff: S.plotOff, orders: S.orders,
   }, 0);
 }
 function deserialize(text) {
@@ -186,6 +190,8 @@ function deserialize(text) {
   S.results = { ...S.results, ...plain(o.results || {}) };
   S.results.errorPct = String(S.results.errorPct); S.results.sigma = String(S.results.sigma); S.results.bicSigma = String(S.results.bicSigma ?? "");
   S.plotOff = plain(o.plotOff || []);
+  S.orders = { ...DEFAULT_ORDERS, ...plain(o.orders || {}) };
+  for (const k of ["minRate", "minConc", "minInhib"]) S.orders[k] = String(S.orders[k]);
   return S;
 }
 
@@ -243,6 +249,8 @@ async function buildSessionZip(S, resultsInfo) {
     if (resultsInfo.errors) res.file("errors.json", JSON.stringify(resultsInfo.errors, null, 4));
     if (resultsInfo.ftests) res.file("F_tests.json", JSON.stringify(resultsInfo.ftests, null, 4));
     if (resultsInfo.modelSelection) res.file("model_selection.json", JSON.stringify(resultsInfo.modelSelection, null, 4));
+    if (resultsInfo.orderRegression) res.file("order_regression.csv", resultsInfo.orderRegression);
+    if (resultsInfo.rateIntervals) res.file("rate_intervals.csv", resultsInfo.rateIntervals);
   }
   root.file("web_session.json", serialize(S));
   return { blob: await zip.generateAsync({ type: "blob", compression: "DEFLATE" }), name: `re-add-session_${stamp}.zip` };
@@ -1096,13 +1104,326 @@ function ResultsView({ S, act, tick, R, fitted }) {
   </div>`;
 }
 
+// ---- Orders tab ---------------------------------------------------------------
+
+/** The Orders tab's inputs: files with their additions, the species and their roles, the rate law and the data sets. */
+function orderSetup(S) {
+  const o = S.orders || DEFAULT_ORDERS;
+  const ras = reAddsOf(S);
+  const files = sortedFiles(S).map((f) => ({ id: f.id, name: f.name, table: f.table, events: O.additionEvents(ras.find((r) => r.fileId === f.id)?.events || []) }));
+  const cands = O.orderCandidates(files);
+  const measured = cands.filter((c) => c.measured);
+  const rate = o.rate && measured.some((c) => c.species === o.rate.species) ? o.rate : O.defaultRateSpecies(cands);
+  const roles = cands.map((c) => {
+    const isRate = !!rate && c.species === rate.species;
+    const formed = c.measured && c.trend > 0;
+    const r = {
+      source: c.measured ? "measured" : "charged",
+      order: !isRate && c.column && !formed, // products go to [I] by default, not into the orders
+      inhib: isRate ? rate.sign > 0 : !!rate && rate.sign < 0 && formed,
+      ...(o.roles[c.species] || {}),
+    };
+    if (!c.measured) r.source = "charged";
+    if (isRate) { r.order = false; r.source = "measured"; }
+    if (r.order && r.inhib) r.inhib = false;
+    return { ...c, ...r, isRate };
+  });
+  const bad = ["minRate", "minConc", "minInhib"].filter((k) => String(o[k]).trim() === "" || !Number.isFinite(Number(o[k])));
+  const spec = rate && {
+    rate,
+    terms: roles.filter((r) => r.order).map((r) => ({ species: r.species, source: r.source })),
+    inhibitor: roles.filter((r) => r.inhib).map((r) => ({ species: r.species, source: r.source })),
+    minRate: Number(o.minRate), minConc: Number(o.minConc), minInhib: Number(o.minInhib),
+  };
+  // default data sets: runs with additions (DPS) each on their own, runs without (OFAT) pooled
+  const ids = new Set(files.map((f) => f.id));
+  const withAdd = files.filter((f) => f.events.length), without = files.filter((f) => !f.events.length);
+  const defEach = files.filter((f) => f.events.length || without.length === 1).map((f) => f.id);
+  const defPool = without.length >= 2 ? without.map((f) => f.id) : [];
+  const each = (o.each ?? defEach).filter((id) => ids.has(id));
+  const pool = (o.pool ?? defPool).filter((id) => ids.has(id));
+  const sets = [
+    ...files.filter((f) => each.includes(f.id)).map((f) => ({ key: f.id, name: stem(f.name), files: [f] })),
+    ...(pool.length >= 2 ? [{ key: "pool", name: `Pooled (${pool.length} files)`, files: files.filter((f) => pool.includes(f.id)) }] : []),
+  ];
+  return { o, files, cands, measured, rate, roles, spec, bad, each, pool, sets, withAdd };
+}
+
+function computeOrders(S) {
+  const setup = orderSetup(S);
+  if (!setup.spec || setup.bad.length) return { setup, sets: [] };
+  const sets = setup.sets.map((ds) => {
+    try { return { ...ds, res: O.analyseDataSet(ds.files, setup.spec) }; } catch (e) { return { ...ds, error: e.message }; }
+  });
+  return { setup, sets };
+}
+function useOrders(S, active) {
+  // the plot selection (sel, view) doesn't change the fits
+  const o = S && S.orders;
+  const key = o ? JSON.stringify([o.rate, o.roles, o.each, o.pool, o.minRate, o.minConc, o.minInhib]) : "";
+  return useMemo(() => (S && active ? computeOrders(S) : null), [S && S.files, S && S.additions, key, active]);
+}
+
+const pm = (v, se, d = 2) => (!Number.isFinite(v) ? "—" : `${v.toFixed(d)}${Number.isFinite(se) ? ` ± ${se.toFixed(d)}` : ""}`);
+const sup = (x) => String(x).replace(/[-0-9.]/g, (c) => ({ "-": "⁻", ".": "·", 0: "⁰", 1: "¹", 2: "²", 3: "³", 4: "⁴", 5: "⁵", 6: "⁶", 7: "⁷", 8: "⁸", 9: "⁹" })[c]);
+/** The inhibition column of a fit. */
+function inhText(f) {
+  if (!f.inh) return "";
+  if (f.inh.kind === "order") return `d = ${pm(f.inh.value, f.inh.se)}`;
+  if (f.inh.limit === "zero") return "K → 0 (no inhibition)";
+  if (f.inh.limit === "infinite") return "K → ∞ (acts as [I]⁻¹)";
+  return `K = ${fmt(f.inh.value, 3)} ± ${fmt(f.inh.se, 2)}`;
+}
+/** The rate law being fitted, as text. */
+function rateLawText(spec) {
+  const R = `${spec.rate.sign > 0 ? "" : "−"}d[${spec.rate.species}]/dt`;
+  const prod = spec.terms.map((t, i) => `[${t.species}]ⁿ${sup(i + 1)}`).join(" ");
+  const I = spec.inhibitor.map((x) => x.species).join(" + ");
+  return { R, prod: prod || "", I };
+}
+const csvCell = (v) => { const t = v === null || v === undefined ? "" : typeof v === "number" ? (Number.isFinite(v) ? String(v) : Number.isNaN(v) ? "" : String(v)) : String(v); return /[",\n]/.test(t) ? `"${t.replaceAll('"', '""')}"` : t; };
+const csvText = (rows) => rows.map((r) => r.map(csvCell).join(",")).join("\n") + "\n";
+
+/** order_regression.csv: every data set and model (plus the rate-ratio solution). */
+function orderResultsCsv(OR) {
+  const terms = OR.setup.spec ? OR.setup.spec.terms.map((t) => t.species) : [];
+  const rows = [["data set", "files", "model", "n", ...terms.map((s) => `${s} order`), ...terms.map((s) => `${s} SE`), "inhibition term", "inhibition value", "inhibition SE", "SSE", "BIC", "delta BIC", "note"]];
+  for (const ds of OR.sets) {
+    const files = ds.files.map((f) => f.name).join("; ");
+    if (ds.error) { rows.push([ds.name, files, "", "", ...terms.map(() => ""), ...terms.map(() => ""), "", "", "", "", "", "", ds.error]); continue; }
+    const rr = ds.res.rateRatio;
+    if (rr) rows.push([ds.name, files, "rate ratio", rr.nEq, ...rr.orders, ...terms.map(() => ""), "", "", "", "", "", "", rr.problem || (rr.nEq > terms.length ? `least squares over ${rr.nEq} additions` : "")]);
+    for (const f of ds.res.fits) {
+      const m = O.ORDER_MODELS.find((x) => x.id === f.model);
+      const note = [f.problem, f.dropped.length ? `not determined (constant): ${f.dropped.map((j) => terms[j]).join(", ")}` : "", f.inh && f.inh.limit ? `K -> ${f.inh.limit === "zero" ? "0" : "infinity"}` : ""].filter(Boolean).join("; ");
+      rows.push([ds.name, files, m.csv, f.n, ...f.orders, ...f.se, f.inh ? (f.inh.kind === "order" ? "order of [I]" : "K") : "", f.inh ? f.inh.value : "", f.inh ? f.inh.se : "", f.sse, f.bic, f.delta, note]);
+    }
+  }
+  return csvText(rows);
+}
+/** rate_intervals.csv: every interval of every file in a data set, used or not. */
+function orderIntervalsCsv(OR) {
+  const spec = OR.setup.spec;
+  if (!spec) return "";
+  const rows = [["file", "t0", "t1", "t mid", `rate (${spec.rate.sign > 0 ? "+" : "-"}d${spec.rate.species}/dt)`, ...spec.terms.map((t) => `${t.species} (${t.source})`), ...(spec.inhibitor.length ? ["[I]"] : []), "used", "left out because"]];
+  const done = new Set();
+  for (const ds of OR.sets) {
+    if (!ds.res) continue;
+    for (const iv of ds.res.intervals) {
+      if (done.has(iv.file)) continue;
+      done.add(iv.file);
+      for (const r of iv.rows) rows.push([iv.file, r.t0, r.t1, r.t, r.R, ...spec.terms.map((_, j) => r.x[j]), ...(spec.inhibitor.length ? [r.I] : []), r.used ? "yes" : "no", r.reason]);
+    }
+  }
+  return csvText(rows);
+}
+
+function OrderRolesPanel({ act, setup }) {
+  const { o, roles, rate, measured, bad, spec } = setup;
+  const setRole = (sp, patch) => act.setOrders({ roles: { ...o.roles, [sp]: { ...(o.roles[sp] || {}), ...patch } } });
+  const law = spec && rateLawText(spec);
+  const thr = (k, label, help) => html`<label class="field"><span>${label}</span><input id=${"ord-" + k} class=${"input mono" + (bad.includes(k) ? " invalid" : "")} inputmode="decimal" value=${o[k]} onInput=${(e) => act.setOrders({ [k]: e.target.value })} /><span class="small muted" style=${{ fontWeight: 400 }}>${help}</span></label>`;
+  return html`<section class="panel">
+    <div class="panel-h"><h2>Rate law</h2><span class="hint">which species enter it, and how</span></div>
+    <div class="panel-b">
+      ${!rate ? html`<div class="note">None of the columns is a time course (numbers after the first row), so there is no rate to take.</div>` : html`
+      <div class="grid2">
+        <label class="field"><span>Rate from</span>
+          <select id="ord-rate" class="input" value=${rate.species} onChange=${(e) => { const c = measured.find((x) => x.species === e.target.value); act.setOrders({ rate: { species: e.target.value, sign: c && c.trend < 0 ? -1 : 1 } }); }}>
+            ${measured.map((c) => html`<option value=${c.species}>${c.species}</option>`)}
+          </select></label>
+        <label class="field"><span>Direction</span>
+          <select id="ord-sign" class="input" value=${String(rate.sign)} onChange=${(e) => act.setOrders({ rate: { ...rate, sign: Number(e.target.value) } })}>
+            <option value="1">formed: +d[${rate.species}]/dt</option><option value="-1">consumed: −d[${rate.species}]/dt</option>
+          </select></label>
+      </div>
+      <div class="tablewrap"><table class="roles">
+        <thead><tr><th>Species</th><th>Concentration</th><th>Order</th><th>In [I]</th></tr></thead>
+        <tbody>${roles.map((r) => html`<tr key=${r.species}>
+          <td>${r.species}${r.isRate ? html` <span class="pill">rate</span>` : ""}</td>
+          <td>${r.isRate || !r.measured ? html`<span class="small">${r.isRate || r.source === "measured" ? "measured" : "charged + additions"}</span>`
+            : html`<select class="input small-input" aria-label=${"Concentration of " + r.species} value=${r.source} onChange=${(e) => setRole(r.species, { source: e.target.value })}><option value="measured">measured</option><option value="charged">charged + additions</option></select>`}</td>
+          <td><input type="checkbox" class="cb" aria-label=${"Fit an order in " + r.species} checked=${r.order} disabled=${r.isRate} onChange=${(e) => setRole(r.species, e.target.checked ? { order: true, inhib: false } : { order: false })} /></td>
+          <td><input type="checkbox" class="cb" aria-label=${"Count " + r.species + " in the inhibitor [I]"} checked=${r.inhib} onChange=${(e) => setRole(r.species, e.target.checked ? { inhib: true, order: false } : { inhib: false })} /></td>
+        </tr>`)}</tbody>
+      </table></div>
+      <div class="note mono" style=${{ fontSize: "12px" }}>${law.R} = k${law.prod ? " · " + law.prod : ""}${law.I ? html`<br/>× [I]ᵈ or ÷ (1 + K[I]),  [I] = ${law.I}` : ""}</div>
+      <div class="grid3">
+        ${thr("minRate", "Min rate", "rate per time unit")}
+        ${thr("minConc", "Min conc.", "measured orders")}
+        ${thr("minInhib", "Min [I]", "if [I] is used")}
+      </div>
+      ${bad.length > 0 && html`<div class="note bad">The thresholds must be numbers.</div>`}
+      <div class="small muted"><b>Measured</b>: mean of the two samples of an interval. <b>Charged + additions</b>: the first-row value (e.g. the catalyst loading) taken through each addition's dilution and added amount, as in the model. Intervals whose rate or a measured concentration is at or below its threshold (in the data's units) are left out of every fit, so all models of a data set see the same intervals.</div>`}
+    </div>
+  </section>`;
+}
+
+function OrderSetsPanel({ act, setup }) {
+  const { files, each, pool } = setup;
+  const toggle = (key, list, id) => act.setOrders({ [key]: list.includes(id) ? list.filter((x) => x !== id) : [...list, id] });
+  const label = (f) => `${f.name}${f.events.length ? ` · ${plural(f.events.length, "addition")}` : ""}`;
+  return html`<section class="panel">
+    <div class="panel-h"><h2>Data sets</h2><span class="hint">uses the files and additions of the Data tab</span></div>
+    <div class="panel-b">
+      <div class="field"><span>Fit each on its own</span>
+        <div class="chips">${files.map((f) => html`<${Chip} key=${f.id} label=${label(f)} on=${each.includes(f.id)} onToggle=${() => toggle("each", each, f.id)} />`)}</div></div>
+      <div class="field"><span>Pool into one fit (one k)</span>
+        <div class="chips">${files.map((f) => html`<${Chip} key=${f.id} label=${label(f)} on=${pool.includes(f.id)} onToggle=${() => toggle("pool", pool, f.id)} />`)}</div>
+        ${pool.length === 1 && html`<span class="small muted" style=${{ fontWeight: 400 }}>Pick two or more files to pool.</span>`}</div>
+      <div class="small muted">By default runs with additions (DPS) are fitted on their own and runs without additions (OFAT) are pooled. A run without additions can't tell a constant concentration (usually the catalyst) apart from k, so that order is left out of its own fit; pooling runs with different loadings determines it. Each addition changes the concentrations independently, which is what lets one DPS run determine every order.</div>
+    </div>
+  </section>`;
+}
+
+function OrderResultsPanel({ act, OR, o }) {
+  const { setup, sets } = OR;
+  const terms = setup.spec ? setup.spec.terms : [];
+  const hasInh = setup.spec && setup.spec.inhibitor.length > 0;
+  const sel = orderSelection(o, sets);
+  const cols = 5 + terms.length + (hasInh ? 1 : 0);
+  return html`<section class="panel">
+    <div class="panel-h"><h2>Orders</h2><span class="hint">ln R fitted over every interval · ± one standard error</span><span class="spacer"></span>
+      <button class="btn small" disabled=${!sets.some((d) => d.res)} onClick=${() => act.save("order_regression.csv", orderResultsCsv(OR))}>order_regression.csv</button>
+      <button class="btn small" disabled=${!sets.some((d) => d.res)} onClick=${() => act.save("rate_intervals.csv", orderIntervalsCsv(OR))}>rate_intervals.csv</button></div>
+    <div class="panel-b">
+      ${!setup.spec ? html`<div class="note">Pick the species to take the rate from.</div>`
+      : setup.bad.length ? html`<div class="note bad">Fix the thresholds on the left.</div>`
+      : !sets.length ? html`<div class="note">Pick at least one data set on the left.</div>` : html`
+      <div class="tablewrap"><table class="orders">
+        <thead><tr><th>Model</th><th class="n">n</th>${terms.map((t) => html`<th class="n">${t.species}</th>`)}${hasInh && html`<th>Inhibition by [I]</th>`}<th class="n">BIC</th><th class="n">ΔBIC</th><th></th></tr></thead>
+        <tbody>${sets.map((ds) => {
+          if (ds.error) return html`<tr class="grp" key=${ds.key}><td colspan=${cols}><b>${ds.name}</b> <span class="muted">${ds.error}</span></td></tr>`;
+          const nAll = ds.res.intervals.reduce((a, iv) => a + iv.rows.length, 0);
+          const rr = ds.res.rateRatio;
+          return [
+            html`<tr class="grp" key=${ds.key + "h"}><td colspan=${cols}><b>${ds.name}</b> <span class="muted small">${ds.res.used.length} of ${nAll} intervals used${ds.files.length > 1 ? ` · ${ds.files.map((f) => f.name).join(", ")}` : ""}</span></td></tr>`,
+            rr && html`<tr key=${ds.key + "rr"} class="rr"><td title="ln(R after / R before) = Σ n ln(Y after / Y before) at each addition">Rate ratio <span class="muted small">· ${plural(rr.nEq, "addition")}${rr.nEq > terms.length && rr.solved ? ", least squares" : ""}</span></td><td class="n"></td>
+              ${rr.solved ? html`${rr.orders.map((v) => html`<td class="n">${pm(v)}</td>`)}${hasInh && html`<td></td>`}<td></td><td></td><td></td>` : html`<td colspan=${cols - 2} class="muted">${rr.problem}</td>`}</tr>`,
+            ...ds.res.fits.map((f) => {
+              const m = O.ORDER_MODELS.find((x) => x.id === f.model);
+              const on = sel && sel.set === ds.key && sel.model === f.model;
+              return html`<tr key=${ds.key + f.model} class=${"pick" + (on ? " best" : "")} onClick=${() => act.setOrders({ sel: { set: ds.key, model: f.model } })} title="Show this fit in the plot">
+                <td>${m.name}</td><td class="n">${f.n}</td>
+                ${!Number.isFinite(f.bic) ? html`<td colspan=${cols - 2} class="muted">${f.problem}</td>` : html`
+                ${f.orders.map((v, j) => html`<td class="n" title=${f.dropped.includes(j) ? "constant in these data: not separable from k" : ""}>${f.dropped.includes(j) ? "n/a" : pm(v, f.se[j])}</td>`)}
+                ${hasInh && html`<td class="mono small">${inhText(f)}</td>`}
+                <td class="n">${f.bic.toFixed(1)}</td><td class="n">${f.delta.toFixed(1)}</td>
+                <td>${f.delta === 0 ? html`<span class="pill good">lowest BIC</span>` : ""}${f.problem ? html` <span class="pill warn" title=${f.problem}>check</span>` : ""}</td>`}
+              </tr>`;
+            }),
+          ];
+        })}</tbody>
+      </table></div>
+      <div class="small muted">Each interval between two samples that doesn't span an addition gives one equation ln R = ln k + Σ n ln[Y] (− ln(1 + K[I]) or + d ln[I]). BIC = n ln(SSE/n) + p ln n, p counting k: compare models within a data set; lower wins, ΔBIC over 6 is strong evidence. n/a: the concentration is constant in that data set, so its order can't be separated from k. Rate ratio: the interval just before and just after each addition, ln(R₂/R₁) = Σ n ln(Y₂/Y₁), solved without the other intervals and without errors. A sample taken exactly at an addition time counts as after the addition.</div>`}
+    </div>
+  </section>`;
+}
+
+/** The data set and model shown in the plot: the clicked one, else the lowest-BIC model of the first data set. */
+function orderSelection(o, sets) {
+  const ok = sets.filter((d) => d.res);
+  if (!ok.length) return null;
+  const ds = ok.find((d) => o.sel && d.key === o.sel.set) || ok[0];
+  const fit = ds.res.fits.find((f) => o.sel && o.sel.set === ds.key && f.model === o.sel.model && Number.isFinite(f.bic)) || ds.res.fits.find((f) => f.delta === 0) || ds.res.fits[0];
+  return { set: ds.key, model: fit.model, ds, fit };
+}
+
+function OrderPlotPanel({ act, OR, o, tick }) {
+  const t = useMemo(() => tokens(), [tick]);
+  const { setup, sets } = OR;
+  const sel = orderSelection(o, sets);
+  const view = o.view === "parity" ? "parity" : "time";
+  const traces = useMemo(() => {
+    if (!sel) return [];
+    const out = [];
+    let cursor = 0;
+    const fitted = Number.isFinite(sel.fit.bic) ? sel.fit.fitted : [];
+    sel.ds.res.intervals.forEach((iv, fi) => {
+      const c = t.series[fi % 8];
+      const used = iv.rows.filter((r) => r.used);
+      const fit = used.map(() => fitted[cursor++]);
+      if (view === "parity") {
+        out.push({ type: "scatter", mode: "markers", name: iv.file, x: used.map((r) => r.R), y: fit, marker: { size: 8, color: c, line: { color: t.surface, width: 1.5 } }, text: used.map((r) => r.t), hovertemplate: `${iv.file}<br>t = %{text:.4g}<br>observed %{x:.4g}<br>model %{y:.4g}<extra></extra>` });
+        return;
+      }
+      const skipped = iv.rows.filter((r) => !r.used && Number.isFinite(r.R));
+      out.push({ type: "scatter", mode: "markers", name: iv.file, x: used.map((r) => r.t), y: used.map((r) => r.R), marker: { size: 8, color: c, line: { color: t.surface, width: 1.5 } }, legendgroup: iv.file, hovertemplate: `${iv.file}<br>t = %{x:.4g}<br>R = %{y:.4g}<extra></extra>` });
+      if (skipped.length) out.push({ type: "scatter", mode: "markers", name: "left out", x: skipped.map((r) => r.t), y: skipped.map((r) => r.R), text: skipped.map((r) => r.reason), marker: { size: 7, color: "rgba(0,0,0,0)", line: { color: t.muted, width: 1.2 } }, legendgroup: "left out", showlegend: fi === 0, hovertemplate: `left out: %{text}<br>t = %{x:.4g}<br>R = %{y:.4g}<extra></extra>` });
+      if (fit.length) {
+        const xs = [], ys = [];
+        let k = 0;
+        iv.rows.forEach((r) => { if (r.used) { xs.push(r.t); ys.push(fit[k++]); } else if (xs.length && xs[xs.length - 1] !== null) { xs.push(null); ys.push(null); } });
+        out.push({ type: "scatter", mode: "lines", name: `${iv.file} model`, x: xs, y: ys, line: { color: c, width: 2 }, legendgroup: iv.file, hovertemplate: `${iv.file} model<br>t = %{x:.4g}<br>R = %{y:.4g}<extra></extra>` });
+      }
+    });
+    if (view === "parity" && out.length) {
+      const all = out.flatMap((tr) => [...tr.x, ...tr.y]).filter((v) => v > 0);
+      const lo = Math.min(...all), hi = Math.max(...all);
+      out.unshift({ type: "scatter", mode: "lines", name: "model = observed", x: [lo, hi], y: [lo, hi], line: { color: t.axis, width: 1, dash: "dash" }, hoverinfo: "skip" });
+    }
+    return out;
+  }, [sel && sel.ds, sel && sel.fit, view, t]);
+  const layout = useMemo(() => {
+    if (!sel) return baseLayout(t);
+    const rt = `${setup.spec.rate.sign > 0 ? "+" : "−"}d[${setup.spec.rate.species}]/dt`;
+    if (view === "parity") return baseLayout(t, { uirevision: sel.set + view, xaxis: { ...baseLayout(t).xaxis, type: "log", title: { text: `observed rate ${rt}` } }, yaxis: { ...baseLayout(t).yaxis, type: "log", title: { text: "model rate" } } });
+    const evs = sel.ds.files.length === 1 ? sel.ds.files[0].events : [];
+    return baseLayout(t, {
+      uirevision: sel.set + view, yaxis: { ...baseLayout(t).yaxis, title: { text: `rate ${rt}` } },
+      shapes: evs.map((e) => ({ type: "line", xref: "x", yref: "paper", x0: e.t, x1: e.t, y0: 0, y1: 1, line: { color: t.muted, width: 1, dash: "dot" } })),
+      annotations: evs.map((e) => ({ x: e.t, xref: "x", y: 1, yref: "paper", yanchor: "bottom", showarrow: false, text: e.adds.filter((a) => a.mmol > 0).map((a) => a.species).join("+") || "add", font: { size: 10, color: t.muted } })),
+    });
+  }, [sel && sel.set, sel && sel.ds, view, t]);
+  if (!sel) return null;
+  const m = O.ORDER_MODELS.find((x) => x.id === sel.model);
+  return html`<section class="panel">
+    <div class="panel-h"><h2>${sel.ds.name} · ${m.name}</h2><span class="hint">click a model row above to show it</span><span class="spacer"></span>
+      <div class="tabs" role="group" aria-label="Plot">${[["time", "Rate vs time"], ["parity", "Model vs observed"]].map(([id, l]) => html`<button class="tab" aria-pressed=${view === id} aria-selected=${view === id} onClick=${() => act.setOrders({ view: id })}>${l}</button>`)}</div></div>
+    <div class="panel-b">
+      ${!Number.isFinite(sel.fit.bic) && html`<div class="note">${sel.fit.problem}</div>`}
+      <${Plot} traces=${traces} layout=${layout} label=${`Rates of ${sel.ds.name} with the ${m.name} fit`} />
+      <div class="small muted">${view === "time" ? "Dots: rates between samples, at the interval midpoint · lines: the fitted rate law · open circles: intervals left out (hover for why) · dotted lines: additions." : "Each used interval's fitted rate against its observed rate (log axes); points on the dashed line are fitted exactly."}</div>
+    </div>
+  </section>`;
+}
+
+function OrderIntervalsPanel({ OR, o }) {
+  const { setup } = OR;
+  const sel = orderSelection(o, OR.sets);
+  if (!sel) return null;
+  const spec = setup.spec;
+  const rows = sel.ds.res.intervals.flatMap((iv) => iv.rows.map((r) => ({ ...r, file: iv.file })));
+  const many = sel.ds.files.length > 1;
+  return html`<section class="panel">
+    <details class="panel-b">
+      <summary>Intervals of ${sel.ds.name} (${sel.ds.res.used.length} used of ${rows.length})</summary>
+      <div class="tablewrap" style=${{ maxHeight: "380px", marginTop: "8px" }}><table>
+        <thead><tr>${many && html`<th>File</th>`}<th class="n">t₀</th><th class="n">t₁</th><th class="n">rate</th>${spec.terms.map((x) => html`<th class="n">${x.species}</th>`)}${spec.inhibitor.length > 0 && html`<th class="n">[I]</th>`}<th>Used</th></tr></thead>
+        <tbody>${rows.map((r, i) => html`<tr key=${i} class=${r.used ? "" : "muted"}>${many && html`<td>${r.file}</td>`}<td class="n">${fmt(r.t0, 5)}</td><td class="n">${fmt(r.t1, 5)}</td><td class="n">${Number.isFinite(r.R) ? fmt(r.R, 4) : ""}</td>
+          ${spec.terms.map((_, j) => html`<td class="n">${r.x.length ? fmt(r.x[j], 4) : ""}</td>`)}${spec.inhibitor.length > 0 && html`<td class="n">${Number.isFinite(r.I) ? fmt(r.I, 4) : ""}</td>`}
+          <td>${r.used ? "yes" : html`<span class="small">${r.reason}</span>`}</td></tr>`)}</tbody>
+      </table></div>
+    </details>
+  </section>`;
+}
+
+function OrdersTab({ S, act, tick, OR }) {
+  if (!S.files.length) return html`<section class="panel"><div class="plot-empty"><div><p>Load time courses on the Data tab first. Add the re-additions of DPS runs there too.</p><button class="btn primary" onClick=${() => act.tab("data")}>Go to the Data tab</button></div></div></section>`;
+  if (!OR) return null;
+  return html`<div class="bench orders">
+    <div class="col"><${OrderRolesPanel} act=${act} setup=${OR.setup} /><${OrderSetsPanel} act=${act} setup=${OR.setup} /></div>
+    <div class="col"><${OrderResultsPanel} act=${act} OR=${OR} o=${S.orders} /><${OrderPlotPanel} act=${act} OR=${OR} o=${S.orders} tick=${tick} /><${OrderIntervalsPanel} OR=${OR} o=${S.orders} /></div>
+  </div>`;
+}
+
 // ---------------------------------------------------------------- app
 
 function App() {
   const [S, setSState] = useState(null);
   const Sref = useRef(null);
   const setS = (next) => { Sref.current = next; setSState(next); };
-  const [tab, setTab] = useState(() => { const h = location.hash.slice(1); return ["data", "model", "results"].includes(h) ? h : "data"; });
+  const [tab, setTab] = useState(() => { const h = location.hash.slice(1); return TABS.includes(h) ? h : "data"; });
   const [run, setRun] = useState(null);
   const [toasts, setToasts] = useState([]);
   const [modal, setModal] = useState(null);
@@ -1124,7 +1445,7 @@ function App() {
       if (saved) { try { setS(deserialize(saved)); return; } catch (e) { console.warn("could not restore session", e); } }
       setS(exampleSession());
     })();
-    const onHash = () => { const h = location.hash.slice(1); if (["data", "model", "results"].includes(h)) setTab(h); };
+    const onHash = () => { const h = location.hash.slice(1); if (TABS.includes(h)) setTab(h); };
     window.addEventListener("hashchange", onHash);
     return () => window.removeEventListener("hashchange", onHash);
   }, []);
@@ -1135,6 +1456,7 @@ function App() {
   }, [S]);
 
   const R = useResults(S);
+  const OR = useOrders(S, tab === "orders");
 
   if (!S) return html`<div class="plot-empty">Loading…</div>`;
 
@@ -1147,6 +1469,7 @@ function App() {
     set: (patch) => up((n) => Object.assign(n, patch)),
     setEditor: (patch) => up((n) => { n.editor = { ...n.editor, ...patch }; }),
     setResults: (patch) => up((n) => { n.results = { ...n.results, ...patch }; }),
+    setOrders: (patch) => up((n) => { n.orders = { ...n.orders, ...patch }; }),
     confirm: (text, yes, onYes) => setModal({ kind: "confirm", text, yes, onYes }),
     save: (name, data) => saveFile(name, data, toast),
     async addFiles(list) {
@@ -1158,7 +1481,7 @@ function App() {
           const text = await readText(file);
           if (ext === "json") { act.handleJson(text, file.name); continue; }
           if (ext !== "csv" && ext !== "txt") { toast(`${file.name}: use .csv or .txt time courses, .json or a session .zip.`, "bad"); continue; }
-          const table = E.parseCsv(text, file.name);
+          const table = E.parseCsv(text, file.name, { timeAlias: true });
           const cols = table.columns.filter((c) => !isEventCol(c));
           const data = {}; cols.forEach((c) => { data[c] = table.data[c]; });
           const clean = { columns: cols, nrows: table.nrows, data };
@@ -1173,7 +1496,7 @@ function App() {
           const f = { id: uid(), name: file.name, table: clean, deleted: [] };
           setS({ ...prev, example: false, files: [...prev.files, f], selectedFile: prev.selectedFile || f.id, results: { ...prev.results, file: prev.results.file || f.id } });
           if (table.warnings.length) toast(`${file.name}: some cells are not numbers and were left empty (${table.warnings[0]}).`, "bad");
-          else toast(`Loaded ${file.name}`);
+          else toast(`Loaded ${file.name}${table.renamedTime ? ` (“${table.renamedTime}” is the time column)` : ""}`);
         } catch (e) { toast(`${file.name}: ${e.message}`, "bad"); }
       }
     },
@@ -1204,6 +1527,7 @@ function App() {
       n.files = n.files.filter((f) => f.id !== id);
       n.additions = n.additions.filter((a) => a.fileId !== id);
       n.trainOff = n.trainOff.filter((x) => x !== id);
+      n.orders = { ...n.orders, each: n.orders.each && n.orders.each.filter((x) => x !== id), pool: n.orders.pool && n.orders.pool.filter((x) => x !== id) };
       if (n.selectedFile === id) n.selectedFile = n.files[0]?.id || null;
       if (n.results.file === id) n.results = { ...n.results, file: n.files[0]?.id || null };
     }),
@@ -1370,7 +1694,9 @@ function App() {
     async saveSession() {
       try {
         const S = cur();
-        const info = R ? { curves: R.curves, errors: Object.keys(R.errors).length ? R.errors : null, ftests: R.ftests, modelSelection: modelSelectionJson(R.bic) } : null;
+        let info = R ? { curves: R.curves, errors: Object.keys(R.errors).length ? R.errors : null, ftests: R.ftests, modelSelection: modelSelectionJson(R.bic) } : null;
+        const ord = S.files.length ? (OR || computeOrders(S)) : null;
+        if (ord && ord.sets.some((d) => d.res)) info = { curves: {}, ...info, orderRegression: orderResultsCsv(ord), rateIntervals: orderIntervalsCsv(ord) };
         const { blob, name } = await buildSessionZip(S, info);
         await saveFile(name, blob, toast);
       } catch (e) { toast(`Could not build the session zip: ${e.message}`, "bad"); }
@@ -1403,7 +1729,7 @@ function App() {
     <header class="top"><div class="top-in">
       <div class="brand"><h1>RE-ADD Modeler</h1><span class="sub">kinetic fits with re-additions</span></div>
       <nav class="tabs" role="tablist" aria-label="Steps">
-        ${[["data", "Data", 1], ["model", "Model", 2], ["results", "Results", 3]].map(([id, label, n]) => html`<button role="tab" class="tab" aria-selected=${tab === id} onClick=${() => goTab(id)}><span class="step">${n}</span>${label}</button>`)}
+        ${[["data", "Data", 1], ["model", "Model", 2], ["results", "Results", 3], ["orders", "Orders", 4]].map(([id, label, n]) => html`<button role="tab" class="tab" aria-selected=${tab === id} onClick=${() => goTab(id)} title=${id === "orders" ? "Reaction orders from the rates, no mechanism needed" : ""}><span class="step">${n}</span>${label}</button>`)}
       </nav>
       <span class="spacer"></span>
       <div class="session-actions">
@@ -1425,6 +1751,7 @@ function App() {
         <div class="col"><${FitPanel} S=${S} act=${act} run=${run} /></div>
       </div>`}
       ${tab === "results" && html`<${ResultsTab} S=${S} act=${act} tick=${tick} R=${R} />`}
+      ${tab === "orders" && html`<${OrdersTab} S=${S} act=${act} tick=${tick} OR=${OR} />`}
       <footer class="small muted" style=${{ marginTop: "24px", display: "flex", gap: "8px", flexWrap: "wrap", alignItems: "center" }}>
         <span>Web version of the <a href="https://gitlab.com/heingroup/re_add_modeler">RE-ADD Modeler</a> desktop app by Finn Bork (MIT license). The optimization methods are COPASI 4.48's own source code (Artistic License 2.0; Praxis routines LGPL), compiled to run in your browser; the model is simulated by this page. Your files never leave your computer.</span>
         <a class="btn ghost small" href=${SOURCE_URL}>Source code on GitHub</a>

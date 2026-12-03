@@ -169,7 +169,7 @@ const NA_STRINGS = new Set(["", "nan", "NaN", "NAN", "NA", "N/A", "n/a", "null",
  * Parse a CSV the way the GUI reads it (pandas.read_csv + dropping "Unnamed" columns).
  * Returns {columns: [...], nrows, data: {col: Float64Array}}.
  */
-export function parseCsv(text, fileName = "file.csv", { requireTime = true } = {}) {
+export function parseCsv(text, fileName = "file.csv", { requireTime = true, timeAlias = false } = {}) {
   const lines = text.replace(/^﻿/, "").split(/\r\n|\n|\r/);
   while (lines.length && lines[lines.length - 1].trim() === "") lines.pop();
   if (!lines.length) throw new Error(`${fileName} is empty`);
@@ -191,8 +191,19 @@ export function parseCsv(text, fileName = "file.csv", { requireTime = true } = {
     });
     data[columns[k]] = col;
   });
+  // timeAlias: take a single "Time", "Time (min)", "time_s", ... column as the time column (the desktop app needs "time")
+  let renamedTime = null;
+  if (timeAlias && !columns.includes("time")) {
+    const alias = columns.filter((c) => /^time([^a-z0-9]|$)/i.test(c));
+    if (alias.length === 1) {
+      renamedTime = alias[0];
+      columns[columns.indexOf(alias[0])] = "time";
+      data.time = data[alias[0]];
+      delete data[alias[0]];
+    }
+  }
   if (requireTime && !columns.includes("time")) throw new Error(`${fileName} has no "time" column (columns: ${columns.join(", ")})`);
-  return { columns, nrows: rows.length, data, warnings: bad.slice(0, 5) };
+  return { columns, nrows: rows.length, data, warnings: bad.slice(0, 5), renamedTime };
 }
 
 /** pandas-style CSV text of a parsed table (NaN written as an empty cell). */

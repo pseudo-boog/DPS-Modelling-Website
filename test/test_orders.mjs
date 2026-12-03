@@ -1,0 +1,137 @@
+// Orders tab: rates, fits and rate ratios against the numpy/scipy reference analysis of the synthetic DPS and
+// OFAT runs in make_orders_ref.py (ref/orders/expected_*.json), plus edge cases.
+import fs from "node:fs";
+import { fileURLToPath } from "node:url";
+import path from "node:path";
+import * as E from "../engine.js";
+import * as O from "../orders.js";
+
+const REF = fileURLToPath(new URL("./ref/orders", import.meta.url));
+const read = (p) => fs.readFileSync(path.join(REF, p), "utf8");
+let fails = 0;
+const check = (name, ok, extra = "") => { console.log(`${ok ? "PASS" : "FAIL"}  ${name}${extra ? "  " + extra : ""}`); if (!ok) fails++; };
+const close = (a, b, rel, abs = 0) => Math.abs(a - b) <= Math.max(rel * Math.abs(b), abs);
+
+const load = (stem) => {
+  const table = E.parseCsv(read(stem + ".csv"), stem + ".csv");
+  const raPath = path.join(REF, stem + "_re_add.json");
+  const raw = fs.existsSync(raPath) ? E.parsePyJson(fs.readFileSync(raPath, "utf8")) : [];
+  const events = O.additionEvents(raw.length ? E.prepareReAdditions(raw, 0).events : []);
+  return { name: stem, table, events };
+};
+// the script's analysis: rate from product formation; ArBr and PhMgBr measured, Cat charged; [I] = product
+const SPEC = {
+  rate: { species: "Prod", sign: 1 },
+  terms: [{ species: "ArBr", source: "measured" }, { species: "PhMgBr", source: "measured" }, { species: "Cat", source: "charged" }],
+  inhibitor: [{ species: "Prod", source: "measured" }],
+  ...O.ORDER_DEFAULTS,
+};
+
+// 1. linear algebra
+{
+  const A = [[1, 2, 3], [4, 5, 6.5], [7, 8.5, 9], [1, 0, 1], [2, 2, 2]];
+  const { U, s, V } = O.svd(A);
+  let worst = 0;
+  for (let i = 0; i < A.length; i++) for (let j = 0; j < 3; j++) {
+    let v = 0; for (let k = 0; k < 3; k++) v += U[i][k] * s[k] * V[j][k];
+    worst = Math.max(worst, Math.abs(v - A[i][j]));
+  }
+  check("SVD reconstructs the matrix", worst < 1e-12, worst.toExponential(1));
+  const fit = O.lstsq([[1, 0], [1, 1], [1, 2], [1, 3]], [1, 3, 5, 7.2]);
+  check("least squares on a line", close(fit.beta[0], 0.96, 1e-12) && close(fit.beta[1], 2.06, 1e-12), fit.beta.join(", "));
+}
+
+// 2. rate intervals = the reference's, run by run
+const refIv = JSON.parse(read("expected_intervals.json"));
+for (const [stem, want] of Object.entries(refIv)) {
+  const f = load(stem);
+  const rows = O.rateIntervals(f.table, f.events, SPEC).filter((r) => r.used);
+  let worst = 0;
+  const same = rows.length === want.length;
+  if (same) rows.forEach((r, i) => [r.t, r.R, r.x[0], r.x[1], r.x[2], r.I].forEach((v, q) => { worst = Math.max(worst, Math.abs(v - want[i][q]) / Math.max(Math.abs(want[i][q]), 1e-12)); }));
+  check(`intervals ${stem}`, same && worst < 1e-12, `${rows.length} vs ${want.length}, max rel dev ${worst.toExponential(1)}`);
+}
+
+// 3. fits and rate ratios = the reference's (DPS runs on their own, OFAT runs pooled)
+const refFits = JSON.parse(read("expected_fits.json"));
+const cache = {};
+for (const ref of refFits) {
+  const res = cache[ref.set] || (cache[ref.set] = O.analyseDataSet(ref.files.map(load), SPEC));
+  if (ref.model === "rate_ratio") {
+    const rr = res.rateRatio;
+    const ok = rr && rr.solved && ref.orders.every((v, i) => close(rr.orders[i], v, 1e-9, 1e-12));
+    check(`${ref.set} rate ratio`, ok, rr ? `${rr.orders.map((v) => v.toFixed(4)).join(" ")} vs ${ref.orders.map((v) => v.toFixed(4)).join(" ")}` : "missing");
+    continue;
+  }
+  const fit = res.fits.find((f) => f.model === ref.model);
+  const got = [...fit.orders, ...(fit.inh ? [fit.inh.value] : [])];
+  const gse = [...fit.se, ...(fit.inh ? [fit.inh.se] : [])];
+  // saturating inhibition: an iterative fit on both sides (golden section over K here, scipy's trust region there)
+  const sat = ref.model === "sat_inh";
+  const tol = sat ? 1e-6 : 1e-9;
+  const ok = fit.n === ref.n && fit.p === ref.p && close(fit.bic, ref.bic, 1e-9, 1e-9) && close(fit.sse, ref.sse, sat ? 1e-10 : 1e-9)
+    && got.every((v, i) => close(v, ref.orders[i], tol, 1e-9)) && gse.every((v, i) => close(v, ref.se[i], tol, 1e-9));
+  check(`${ref.set} ${ref.model}`, ok, `orders ${got.map((v) => v.toFixed(4)).join(" ")} (${ref.orders.map((v) => v.toFixed(4)).join(" ")}) BIC ${fit.bic.toFixed(3)} (${ref.bic.toFixed(3)})`);
+}
+
+// 4. edge cases
+{
+  // one run without additions: the charged catalyst is constant, so its order is left out (not fitted)
+  const f = load("sys1_OFAT_std");
+  const res = O.analyseDataSet([f], SPEC);
+  const p = res.fits.find((x) => x.model === "power");
+  check("single OFAT run: catalyst order not identifiable", p.dropped.includes(2) && Number.isNaN(p.orders[2]) && Number.isFinite(p.orders[0]) && p.p === 3, `dropped ${p.dropped}`);
+  check("single OFAT run: no rate-ratio solution", res.rateRatio === null);
+  // no inhibitor: only the power law
+  const r2 = O.analyseDataSet([f], { ...SPEC, inhibitor: [] });
+  check("no inhibitor: power law only", r2.fits.length === 1 && r2.fits[0].model === "power");
+  // K -> 0 when the data have no inhibition: simulated power-law data
+  const T = [], Pc = [], A = [], B = [];
+  let a = 0.1, b = 0.15, pr = 0;
+  for (let i = 0; i <= 40; i++) { T.push(i * 2); A.push(a); B.push(b); Pc.push(pr); for (let s = 0; s < 200; s++) { const r = 0.5 * a * b * 0.01; a -= r; b -= r; pr += r; } }
+  const tab = { columns: ["time", "A", "B", "P"], nrows: T.length, data: { time: Float64Array.from(T), A: Float64Array.from(A), B: Float64Array.from(B), P: Float64Array.from(Pc) } };
+  const spec = { rate: { species: "P", sign: 1 }, terms: [{ species: "A", source: "measured" }, { species: "B", source: "measured" }], inhibitor: [{ species: "P", source: "measured" }], minRate: 0, minConc: 0, minInhib: 0 };
+  const rs = O.analyseDataSet([{ name: "sim", table: tab, events: [] }], spec);
+  const sat = rs.fits.find((x) => x.model === "sat_inh");
+  const pw = rs.fits.find((x) => x.model === "power");
+  check("no inhibition in the data: saturating model costs BIC over the power law", sat.bic > pw.bic, rs.fits.map((x) => `${x.model} ${x.bic.toFixed(1)}`).join(", "));
+  check("no inhibition in the data: K small or -> 0", sat.inh.limit === "zero" || sat.inh.value < 1, `K ${sat.inh.value} ${sat.inh.limit}`);
+  check("finite differences of A·B data give orders near 1, 1", Math.abs(pw.orders[0] - 1) < 0.05 && Math.abs(pw.orders[1] - 1) < 0.05, pw.orders.map((v) => v.toFixed(3)).join(", "));
+  // rate ratio needs as many additions as orders
+  const d1 = load("sys1_DPS");
+  const rr = O.rateRatioOrders(d1.table, d1.events, { ...SPEC, terms: [...SPEC.terms, { species: "Prod", source: "measured" }] });
+  check("rate ratio with fewer additions than orders is not solved", !rr.solved && /needs 4 additions/.test(rr.problem), rr.problem);
+  // charged concentration follows dilution and added amounts
+  const ev = O.additionEvents([[{ species: "cat", rct_volume_ml: 30, added_vol_ml: 0.3, mmol: 0.06, time_re_add: "111" }, { species: "A", rct_volume_ml: 30, added_vol_ml: 0.5, mmol: 1, time_re_add: "111" }]].map((e) => e));
+  const prepared = O.additionEvents(E.prepareReAdditions([[{ species: "cat", rct_volume_ml: 30, added_vol_ml: 0.3, mmol: 0.06, time_re_add: "111" }, { species: "A", rct_volume_ml: 30, added_vol_ml: 0.5, mmol: 1, time_re_add: "111" }]], 0).events);
+  const c = O.chargedConcentration(0.01, prepared, "cat", 120);
+  check("charged catalyst after a two-species addition", close(c, (0.01 * 30 + 0.06) / 30.8, 1e-14), `${c}`);
+  check("charged value before the addition is unchanged", O.chargedConcentration(0.01, ev, "cat", 100) === 0.01);
+  // defaults: product found by name, consumed species otherwise
+  const cands = O.orderCandidates([d1]);
+  check("candidates: Cat is charged only, the others measured", cands.find((x) => x.species === "Cat").measured === false && cands.filter((x) => x.measured).length === 3);
+  check("default rate species: Prod formed", JSON.stringify(O.defaultRateSpecies(cands)) === JSON.stringify({ species: "Prod", sign: 1 }));
+  const noP = O.orderCandidates([{ table: { ...d1.table, columns: ["time", "ArBr", "PhMgBr", "Cat"] }, events: d1.events }]);
+  check("default rate species without a product: consumption of a substrate", O.defaultRateSpecies(noP).sign === -1, JSON.stringify(O.defaultRateSpecies(noP)));
+}
+
+// 5. runs without additions in the mechanism fitting (OFAT): no events in the model, simulation runs
+{
+  const f = load("sys1_OFAT_std");
+  const m = E.makeMechanism("base", [{ rct: "ArBr + Cat -> c1" }, { rct: "c1 + PhMgBr -> c2" }, { rct: "c2 -> Prod + Cat" }]);
+  const sb = E.buildSbString(m, []);
+  check("no additions: model has no events", !/at\(|event_/.test(sb));
+  const prob = E.buildProblem(m, [{ name: f.name, table: f.table }], [], ["ArBr", "PhMgBr", "Prod"]);
+  check("no additions: problem has no events, catalyst from the first row", prob.experiments[0].events.length === 0 && prob.experiments[0].y0[prob.species.indexOf("Cat")] === 0.001);
+  const obj = E.createObjective(prob)(prob.fit.map(() => 1));
+  check("no additions: objective is finite", Number.isFinite(obj), String(obj));
+  // a "Time (min)" header is taken as the time column when asked
+  const t = E.parseCsv("Time (min),A\n0,1\n1,0.5\n", "x.csv", { timeAlias: true });
+  check("time column alias", t.columns[0] === "time" && t.renamedTime === "Time (min)" && t.data.time[1] === 1);
+  let threw = false;
+  try { E.parseCsv("Time (min),A\n0,1\n", "x.csv"); } catch { threw = true; }
+  check("without the alias option a time column is still required (desktop rule)", threw);
+}
+
+console.log(fails ? `\n${fails} FAILED` : "\nall passed");
+process.exit(fails ? 1 : 0);
