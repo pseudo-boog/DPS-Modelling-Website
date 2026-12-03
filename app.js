@@ -191,7 +191,9 @@ function deserialize(text) {
   S.results.errorPct = String(S.results.errorPct); S.results.sigma = String(S.results.sigma); S.results.bicSigma = String(S.results.bicSigma ?? "");
   S.plotOff = plain(o.plotOff || []);
   S.orders = { ...DEFAULT_ORDERS, ...plain(o.orders || {}) };
-  for (const k of ["minRate", "minConc", "minInhib"]) S.orders[k] = String(S.orders[k]);
+  for (const k of ["minRate", "minConc", "minInhib", "window"]) S.orders[k] = String(S.orders[k] ?? DEFAULT_ORDERS[k]);
+  // the first version's fixed thresholds (M and min) become automatic ones
+  if (S.orders.minRate === "2e-5" && S.orders.minConc === "2e-3" && S.orders.minInhib === "1e-3") Object.assign(S.orders, { minRate: "", minConc: "", minInhib: "" });
   return S;
 }
 
@@ -1114,30 +1116,38 @@ function orderSetup(S) {
   const cands = O.orderCandidates(files);
   const measured = cands.filter((c) => c.measured);
   const rate = o.rate && measured.some((c) => c.species === o.rate.species) ? o.rate : O.defaultRateSpecies(cands);
+  const mostFormed = [...measured].sort((a, b) => b.trend - a.trend)[0];
   const roles = cands.map((c) => {
     const isRate = !!rate && c.species === rate.species;
     const formed = c.measured && c.trend > 0;
+    const catalyst = O.isCatalyst(c);
+    const ov = { ...(o.roles[c.species] || {}) };
+    if (ov.inhib !== undefined && ov.bind === undefined) ov.bind = ov.inhib; // sessions saved before "binds catalyst"
     const r = {
-      source: c.measured ? "measured" : "charged",
-      order: !isRate && c.column && !formed, // products go to [I] by default, not into the orders
-      inhib: isRate ? rate.sign > 0 : !!rate && rate.sign < 0 && formed,
-      ...(o.roles[c.species] || {}),
+      // the catalyst defaults to its charged amount (a measured cat column is usually the free catalyst)
+      source: catalyst || !c.measured ? "charged" : "measured",
+      // orders by default: species present at the start that the reaction doesn't form (a consumed rate species
+      // included), and the catalyst
+      order: isRate ? rate.sign < 0 : c.column && (catalyst || (c.start > 0 && !formed)),
+      // may bind the catalyst by default: the product the rate is taken from (or the main product)
+      bind: isRate ? rate.sign > 0 : !!rate && rate.sign < 0 && !!mostFormed && c.species === mostFormed.species && formed,
+      ...ov,
     };
     if (!c.measured) r.source = "charged";
-    if (isRate) { r.order = false; r.source = "measured"; }
-    if (r.order && r.inhib) r.inhib = false;
-    return { ...c, ...r, isRate };
+    if (isRate) r.source = "measured";
+    return { ...c, order: r.order, bind: r.bind, source: r.source, isRate, catalyst };
   });
-  const bad = ["minRate", "minConc", "minInhib"].filter((k) => String(o[k]).trim() === "" || !Number.isFinite(Number(o[k])));
+  const bad = ["minRate", "minConc", "minInhib"].filter((k) => String(o[k] ?? "").trim() !== "" && !Number.isFinite(Number(o[k])));
+  const thr = (k) => (String(o[k] ?? "").trim() === "" ? "" : Number(o[k]));
   const spec = rate && {
     rate,
     terms: roles.filter((r) => r.order).map((r) => ({ species: r.species, source: r.source })),
-    inhibitor: roles.filter((r) => r.inhib).map((r) => ({ species: r.species, source: r.source })),
-    minRate: Number(o.minRate), minConc: Number(o.minConc), minInhib: Number(o.minInhib),
+    binders: roles.filter((r) => r.bind).map((r) => ({ species: r.species, source: r.source })),
+    minRate: thr("minRate"), minConc: thr("minConc"), minInhib: thr("minInhib"), window: Number(o.window) || 2,
   };
   // default data sets: runs with additions (DPS) each on their own, runs without (OFAT) pooled
   const ids = new Set(files.map((f) => f.id));
-  const withAdd = files.filter((f) => f.events.length), without = files.filter((f) => !f.events.length);
+  const without = files.filter((f) => !f.events.length);
   const defEach = files.filter((f) => f.events.length || without.length === 1).map((f) => f.id);
   const defPool = without.length >= 2 ? without.map((f) => f.id) : [];
   const each = (o.each ?? defEach).filter((id) => ids.has(id));
@@ -1146,7 +1156,7 @@ function orderSetup(S) {
     ...files.filter((f) => each.includes(f.id)).map((f) => ({ key: f.id, name: stem(f.name), files: [f] })),
     ...(pool.length >= 2 ? [{ key: "pool", name: `Pooled (${pool.length} files)`, files: files.filter((f) => pool.includes(f.id)) }] : []),
   ];
-  return { o, files, cands, measured, rate, roles, spec, bad, each, pool, sets, withAdd };
+  return { o, files, cands, measured, rate, roles, spec, bad, each, pool, sets };
 }
 
 function computeOrders(S) {
@@ -1160,59 +1170,73 @@ function computeOrders(S) {
 function useOrders(S, active) {
   // the plot selection (sel, view) doesn't change the fits
   const o = S && S.orders;
-  const key = o ? JSON.stringify([o.rate, o.roles, o.each, o.pool, o.minRate, o.minConc, o.minInhib]) : "";
+  const key = o ? JSON.stringify([o.rate, o.roles, o.each, o.pool, o.minRate, o.minConc, o.minInhib, o.window]) : "";
   return useMemo(() => (S && active ? computeOrders(S) : null), [S && S.files, S && S.additions, key, active]);
 }
 
 const pm = (v, se, d = 2) => (!Number.isFinite(v) ? "—" : `${v.toFixed(d)}${Number.isFinite(se) ? ` ± ${se.toFixed(d)}` : ""}`);
 const sup = (x) => String(x).replace(/[-0-9.]/g, (c) => ({ "-": "⁻", ".": "·", 0: "⁰", 1: "¹", 2: "²", 3: "³", 4: "⁴", 5: "⁵", 6: "⁶", 7: "⁷", 8: "⁸", 9: "⁹" })[c]);
-/** The inhibition column of a fit. */
-function inhText(f) {
-  if (!f.inh) return "";
-  if (f.inh.kind === "order") return `d = ${pm(f.inh.value, f.inh.se)}`;
-  if (f.inh.limit === "zero") return "K → 0 (no inhibition)";
-  if (f.inh.limit === "infinite") return "K → ∞ (acts as [I]⁻¹)";
-  return `K = ${fmt(f.inh.value, 3)} ± ${fmt(f.inh.se, 2)}`;
+const modelOf = (ds, f) => ds.res.models.find((m) => m.id === f.model);
+/** The catalyst-binding column of a fit: K's (or the order d of a power-law term). */
+function bindText(f, binders) {
+  return f.binding.map((b) => {
+    const s = binders[b.j].species;
+    if (b.kind === "d") return `d[${s}] = ${pm(b.value, b.se)}`;
+    if (b.limit === "zero") return `K[${s}] → 0`;
+    if (b.limit === "infinite") return `K[${s}] → ∞`;
+    if (b.rel) return `K[${s}]/K[${binders[b.rel.to].species}] = ${fmt(b.rel.value, 3)}${Number.isFinite(b.rel.se) ? ` ± ${fmt(b.rel.se, 2)}` : ""}`;
+    return `K[${s}] = ${fmt(b.value, 3)}${Number.isFinite(b.se) ? ` ± ${fmt(b.se, 2)}` : ""}`;
+  }).join(" · ");
 }
 /** The rate law being fitted, as text. */
 function rateLawText(spec) {
   const R = `${spec.rate.sign > 0 ? "" : "−"}d[${spec.rate.species}]/dt`;
   const prod = spec.terms.map((t, i) => `[${t.species}]ⁿ${sup(i + 1)}`).join(" ");
-  const I = spec.inhibitor.map((x) => x.species).join(" + ");
-  return { R, prod: prod || "", I };
+  const den = spec.binders.map((x) => `K[${x.species}]`).join(" + ");
+  return { R, prod, den };
 }
 const csvCell = (v) => { const t = v === null || v === undefined ? "" : typeof v === "number" ? (Number.isFinite(v) ? String(v) : Number.isNaN(v) ? "" : String(v)) : String(v); return /[",\n]/.test(t) ? `"${t.replaceAll('"', '""')}"` : t; };
 const csvText = (rows) => rows.map((r) => r.map(csvCell).join(",")).join("\n") + "\n";
 
 /** order_regression.csv: every data set and model (plus the rate-ratio solution). */
 function orderResultsCsv(OR) {
-  const terms = OR.setup.spec ? OR.setup.spec.terms.map((t) => t.species) : [];
-  const rows = [["data set", "files", "model", "n", ...terms.map((s) => `${s} order`), ...terms.map((s) => `${s} SE`), "inhibition term", "inhibition value", "inhibition SE", "SSE", "BIC", "delta BIC", "note"]];
+  const spec = OR.setup.spec;
+  const terms = spec ? spec.terms.map((t) => t.species) : [];
+  const binders = spec ? spec.binders.map((t) => t.species) : [];
+  const blank = (n) => Array(n).fill("");
+  const rows = [["data set", "files", "model", "n", ...terms.map((s) => `${s} order`), ...terms.map((s) => `${s} SE`), ...binders.flatMap((s) => [`K_${s}`, `K_${s} SE`, `d_${s}`, `d_${s} SE`]), "SSE", "BIC", "delta BIC", "note"]];
   for (const ds of OR.sets) {
     const files = ds.files.map((f) => f.name).join("; ");
-    if (ds.error) { rows.push([ds.name, files, "", "", ...terms.map(() => ""), ...terms.map(() => ""), "", "", "", "", "", "", ds.error]); continue; }
+    if (ds.error) { rows.push([ds.name, files, "", "", ...blank(2 * terms.length + 4 * binders.length), "", "", "", ds.error]); continue; }
     const rr = ds.res.rateRatio;
-    if (rr) rows.push([ds.name, files, "rate ratio", rr.nEq, ...rr.orders, ...terms.map(() => ""), "", "", "", "", "", "", rr.problem || (rr.nEq > terms.length ? `least squares over ${rr.nEq} additions` : "")]);
+    if (rr) rows.push([ds.name, files, "rate ratio", rr.nEq, ...rr.orders, ...blank(terms.length + 4 * binders.length), "", "", "", rr.problem || (rr.nEq > terms.length ? `least squares over ${rr.nEq} additions` : "")]);
     for (const f of ds.res.fits) {
-      const m = O.ORDER_MODELS.find((x) => x.id === f.model);
-      const note = [f.problem, f.dropped.length ? `not determined (constant): ${f.dropped.map((j) => terms[j]).join(", ")}` : "", f.inh && f.inh.limit ? `K -> ${f.inh.limit === "zero" ? "0" : "infinity"}` : ""].filter(Boolean).join("; ");
-      rows.push([ds.name, files, m.csv, f.n, ...f.orders, ...f.se, f.inh ? (f.inh.kind === "order" ? "order of [I]" : "K") : "", f.inh ? f.inh.value : "", f.inh ? f.inh.se : "", f.sse, f.bic, f.delta, note]);
+      const cells = binders.flatMap((_, j) => {
+        const b = f.binding.find((x) => x.j === j);
+        if (!b) return blank(4);
+        return b.kind === "K" ? [b.value, b.se, "", ""] : ["", "", b.value, b.se];
+      });
+      const note = [f.problem, f.dropped.length ? `not determined (constant): ${f.dropped.map((j) => terms[j]).join(", ")}` : "",
+        ...f.binding.filter((b) => b.limit).map((b) => `K_${binders[b.j]} -> ${b.limit === "zero" ? "0" : "infinity"}`),
+        ...f.binding.filter((b) => b.rel).map((b) => `K_${binders[b.j]}/K_${binders[b.rel.to]} = ${b.rel.value}`)].filter(Boolean).join("; ");
+      rows.push([ds.name, files, O.modelLabel(modelOf(ds, f), spec.binders, true), f.n, ...f.orders, ...f.se, ...cells, f.sse, f.bic, f.delta, note]);
     }
   }
   return csvText(rows);
 }
-/** rate_intervals.csv: every interval of every file in a data set, used or not. */
+/** rate_intervals.csv: every rate window of every file in a data set, used or not. */
 function orderIntervalsCsv(OR) {
   const spec = OR.setup.spec;
   if (!spec) return "";
-  const rows = [["file", "t0", "t1", "t mid", `rate (${spec.rate.sign > 0 ? "+" : "-"}d${spec.rate.species}/dt)`, ...spec.terms.map((t) => `${t.species} (${t.source})`), ...(spec.inhibitor.length ? ["[I]"] : []), "used", "left out because"]];
+  const extra = spec.binders.map((x, j) => ({ x, j })).filter(({ x }) => !spec.terms.some((t) => t.species === x.species));
+  const rows = [["file", "t0", "t1", "t mean", "samples", `rate (${spec.rate.sign > 0 ? "+" : "-"}d${spec.rate.species}/dt)`, ...spec.terms.map((t) => `${t.species} (${t.source})`), ...extra.map(({ x }) => `${x.species} (${x.source})`), "used", "left out because"]];
   const done = new Set();
   for (const ds of OR.sets) {
     if (!ds.res) continue;
     for (const iv of ds.res.intervals) {
       if (done.has(iv.file)) continue;
       done.add(iv.file);
-      for (const r of iv.rows) rows.push([iv.file, r.t0, r.t1, r.t, r.R, ...spec.terms.map((_, j) => r.x[j]), ...(spec.inhibitor.length ? [r.I] : []), r.used ? "yes" : "no", r.reason]);
+      for (const r of iv.rows) rows.push([iv.file, r.t0, r.t1, r.t, r.n, r.R, ...spec.terms.map((_, j) => r.x[j]), ...extra.map(({ j }) => r.b[j]), r.used ? "yes" : "no", r.reason]);
     }
   }
   return csvText(rows);
@@ -1222,7 +1246,7 @@ function OrderRolesPanel({ act, setup }) {
   const { o, roles, rate, measured, bad, spec } = setup;
   const setRole = (sp, patch) => act.setOrders({ roles: { ...o.roles, [sp]: { ...(o.roles[sp] || {}), ...patch } } });
   const law = spec && rateLawText(spec);
-  const thr = (k, label, help) => html`<label class="field"><span>${label}</span><input id=${"ord-" + k} class=${"input mono" + (bad.includes(k) ? " invalid" : "")} inputmode="decimal" value=${o[k]} onInput=${(e) => act.setOrders({ [k]: e.target.value })} /><span class="small muted" style=${{ fontWeight: 400 }}>${help}</span></label>`;
+  const thr = (k, label, help) => html`<label class="field"><span>${label}</span><input id=${"ord-" + k} class=${"input mono" + (bad.includes(k) ? " invalid" : "")} inputmode="decimal" placeholder="auto" value=${o[k] ?? ""} onInput=${(e) => act.setOrders({ [k]: e.target.value })} /><span class="small muted" style=${{ fontWeight: 400 }}>${help}</span></label>`;
   return html`<section class="panel">
     <div class="panel-h"><h2>Rate law</h2><span class="hint">which species enter it, and how</span></div>
     <div class="panel-b">
@@ -1238,23 +1262,29 @@ function OrderRolesPanel({ act, setup }) {
           </select></label>
       </div>
       <div class="tablewrap"><table class="roles">
-        <thead><tr><th>Species</th><th>Concentration</th><th>Order</th><th>In [I]</th></tr></thead>
+        <thead><tr><th>Species</th><th>Concentration</th><th title="Fit an order n in this species">Order</th><th title="The species may bind (inhibit or saturate) the catalyst: fit 1/(1 + K[X])">Binds catalyst</th></tr></thead>
         <tbody>${roles.map((r) => html`<tr key=${r.species}>
-          <td>${r.species}${r.isRate ? html` <span class="pill">rate</span>` : ""}</td>
-          <td>${r.isRate || !r.measured ? html`<span class="small">${r.isRate || r.source === "measured" ? "measured" : "charged + additions"}</span>`
-            : html`<select class="input small-input" aria-label=${"Concentration of " + r.species} value=${r.source} onChange=${(e) => setRole(r.species, { source: e.target.value })}><option value="measured">measured</option><option value="charged">charged + additions</option></select>`}</td>
-          <td><input type="checkbox" class="cb" aria-label=${"Fit an order in " + r.species} checked=${r.order} disabled=${r.isRate} onChange=${(e) => setRole(r.species, e.target.checked ? { order: true, inhib: false } : { order: false })} /></td>
-          <td><input type="checkbox" class="cb" aria-label=${"Count " + r.species + " in the inhibitor [I]"} checked=${r.inhib} onChange=${(e) => setRole(r.species, e.target.checked ? { inhib: true, order: false } : { inhib: false })} /></td>
+          <td>${r.species}${r.isRate ? html` <span class="pill">rate</span>` : r.catalyst ? html` <span class="pill">catalyst</span>` : ""}</td>
+          <td>${r.isRate || !r.measured ? html`<span class="small">${r.isRate || r.source === "measured" ? "measured" : "charged"}</span>`
+            : html`<select class="input small-input" aria-label=${"Concentration of " + r.species} value=${r.source} onChange=${(e) => setRole(r.species, { source: e.target.value })}><option value="measured">measured</option><option value="charged">charged</option></select>`}</td>
+          <td><input type="checkbox" class="cb" aria-label=${"Fit an order in " + r.species} checked=${r.order} onChange=${(e) => setRole(r.species, { order: e.target.checked })} /></td>
+          <td><input type="checkbox" class="cb" aria-label=${r.species + " may bind the catalyst"} checked=${r.bind} onChange=${(e) => setRole(r.species, { bind: e.target.checked, inhib: undefined })} /></td>
         </tr>`)}</tbody>
       </table></div>
-      <div class="note mono" style=${{ fontSize: "12px" }}>${law.R} = k${law.prod ? " · " + law.prod : ""}${law.I ? html`<br/>× [I]ᵈ or ÷ (1 + K[I]),  [I] = ${law.I}` : ""}</div>
-      <div class="grid3">
-        ${thr("minRate", "Min rate", "rate per time unit")}
-        ${thr("minConc", "Min conc.", "measured orders")}
-        ${thr("minInhib", "Min [I]", "if [I] is used")}
+      <div class="note mono" style=${{ fontSize: "12px" }}>${law.R} = k${law.prod ? " · " + law.prod : ""}${law.den ? html`<br/>÷ (1 + ${law.den})` : ""}</div>
+      <div class="grid2">
+        <label class="field"><span>Samples per rate</span>
+          <select id="ord-window" class="input" value=${String(o.window || 2)} onChange=${(e) => act.setOrders({ window: e.target.value })}>
+            ${[2, 3, 4, 5, 7].map((w) => html`<option value=${String(w)}>${w === 2 ? "2 (consecutive samples)" : `${w} (straight-line slope)`}</option>`)}
+          </select></label>
+        ${thr("minRate", "Min rate", "empty: 2% of the largest")}
       </div>
-      ${bad.length > 0 && html`<div class="note bad">The thresholds must be numbers.</div>`}
-      <div class="small muted"><b>Measured</b>: mean of the two samples of an interval. <b>Charged + additions</b>: the first-row value (e.g. the catalyst loading) taken through each addition's dilution and added amount, as in the model. Intervals whose rate or a measured concentration is at or below its threshold (in the data's units) are left out of every fit, so all models of a data set see the same intervals.</div>`}
+      <div class="grid2">
+        ${thr("minConc", "Min conc. (orders)", "empty: 2% of each one's largest")}
+        ${thr("minInhib", "Min conc. (binders)", "empty: 1% of each one's largest")}
+      </div>
+      ${bad.length > 0 && html`<div class="note bad">The thresholds must be numbers, or empty for automatic ones.</div>`}
+      <div class="small muted"><b>Order</b>: the rate goes as [X]ⁿ. <b>Binds catalyst</b>: X may tie up the catalyst (product inhibition, a substrate that saturates it, an additive); if it binds reversibly, the free catalyst is a fraction 1/(1 + K[X]) of the total. Each binder is tested alone and all of them together, and a species can have both. <b>Charged</b>: the first-row value (e.g. the catalyst loading) taken through each addition's dilution and added amount. <b>Samples per rate</b>: noisy data give better rates from a straight line through 3–5 samples. Rates and concentrations at or below the thresholds (in the data's units) are left out of every fit.</div>`}
     </div>
   </section>`;
 }
@@ -1271,43 +1301,44 @@ function OrderSetsPanel({ act, setup }) {
       <div class="field"><span>Pool into one fit (one k)</span>
         <div class="chips">${files.map((f) => html`<${Chip} key=${f.id} label=${label(f)} on=${pool.includes(f.id)} onToggle=${() => toggle("pool", pool, f.id)} />`)}</div>
         ${pool.length === 1 && html`<span class="small muted" style=${{ fontWeight: 400 }}>Pick two or more files to pool.</span>`}</div>
-      <div class="small muted">By default runs with additions (DPS) are fitted on their own and runs without additions (OFAT) are pooled. A run without additions can't tell a constant concentration (usually the catalyst) apart from k, so that order is left out of its own fit; pooling runs with different loadings determines it. Each addition changes the concentrations independently, which is what lets one DPS run determine every order.</div>
+      <div class="small muted">By default runs with additions (DPS) are fitted on their own and runs without additions (OFAT) are pooled. In a run without additions the concentrations move together (substrates fall as products rise), so their effects are hard to tell apart and a constant one (usually the catalyst) can't be separated from k: it shows as n/a. Additions, or pooling runs with different starting amounts, move them independently.</div>
     </div>
   </section>`;
 }
 
 function OrderResultsPanel({ act, OR, o }) {
   const { setup, sets } = OR;
-  const terms = setup.spec ? setup.spec.terms : [];
-  const hasInh = setup.spec && setup.spec.inhibitor.length > 0;
+  const spec = setup.spec;
+  const terms = spec ? spec.terms : [];
+  const hasBind = spec && spec.binders.length > 0;
   const sel = orderSelection(o, sets);
-  const cols = 5 + terms.length + (hasInh ? 1 : 0);
+  const cols = 5 + terms.length + (hasBind ? 1 : 0);
+  const auto = sets.find((d) => d.res)?.res.intervals[0]?.rows.thresholds;
   return html`<section class="panel">
-    <div class="panel-h"><h2>Orders</h2><span class="hint">ln R fitted over every interval · ± one standard error</span><span class="spacer"></span>
+    <div class="panel-h"><h2>Orders</h2><span class="hint">ln R fitted over every rate · ± one standard error</span><span class="spacer"></span>
       <button class="btn small" disabled=${!sets.some((d) => d.res)} onClick=${() => act.save("order_regression.csv", orderResultsCsv(OR))}>order_regression.csv</button>
       <button class="btn small" disabled=${!sets.some((d) => d.res)} onClick=${() => act.save("rate_intervals.csv", orderIntervalsCsv(OR))}>rate_intervals.csv</button></div>
     <div class="panel-b">
-      ${!setup.spec ? html`<div class="note">Pick the species to take the rate from.</div>`
+      ${!spec ? html`<div class="note">Pick the species to take the rate from.</div>`
       : setup.bad.length ? html`<div class="note bad">Fix the thresholds on the left.</div>`
       : !sets.length ? html`<div class="note">Pick at least one data set on the left.</div>` : html`
       <div class="tablewrap"><table class="orders">
-        <thead><tr><th>Model</th><th class="n">n</th>${terms.map((t) => html`<th class="n">${t.species}</th>`)}${hasInh && html`<th>Inhibition by [I]</th>`}<th class="n">BIC</th><th class="n">ΔBIC</th><th></th></tr></thead>
+        <thead><tr><th>Model</th><th class="n">n</th>${terms.map((t) => html`<th class="n">${t.species}</th>`)}${hasBind && html`<th>Catalyst binding</th>`}<th class="n">BIC</th><th class="n">ΔBIC</th><th></th></tr></thead>
         <tbody>${sets.map((ds) => {
           if (ds.error) return html`<tr class="grp" key=${ds.key}><td colspan=${cols}><b>${ds.name}</b> <span class="muted">${ds.error}</span></td></tr>`;
           const nAll = ds.res.intervals.reduce((a, iv) => a + iv.rows.length, 0);
           const rr = ds.res.rateRatio;
           return [
-            html`<tr class="grp" key=${ds.key + "h"}><td colspan=${cols}><b>${ds.name}</b> <span class="muted small">${ds.res.used.length} of ${nAll} intervals used${ds.files.length > 1 ? ` · ${ds.files.map((f) => f.name).join(", ")}` : ""}</span></td></tr>`,
+            html`<tr class="grp" key=${ds.key + "h"}><td colspan=${cols}><b>${ds.name}</b> <span class="muted small">${ds.res.used.length} of ${nAll} rates used${ds.files.length > 1 ? ` · ${ds.files.map((f) => f.name).join(", ")}` : ""}</span></td></tr>`,
             rr && html`<tr key=${ds.key + "rr"} class="rr"><td title="ln(R after / R before) = Σ n ln(Y after / Y before) at each addition">Rate ratio <span class="muted small">· ${plural(rr.nEq, "addition")}${rr.nEq > terms.length && rr.solved ? ", least squares" : ""}</span></td><td class="n"></td>
-              ${rr.solved ? html`${rr.orders.map((v) => html`<td class="n">${pm(v)}</td>`)}${hasInh && html`<td></td>`}<td></td><td></td><td></td>` : html`<td colspan=${cols - 2} class="muted">${rr.problem}</td>`}</tr>`,
+              ${rr.solved ? html`${rr.orders.map((v) => html`<td class="n">${pm(v)}</td>`)}${hasBind && html`<td></td>`}<td></td><td></td><td></td>` : html`<td colspan=${cols - 2} class="muted">${rr.problem}</td>`}</tr>`,
             ...ds.res.fits.map((f) => {
-              const m = O.ORDER_MODELS.find((x) => x.id === f.model);
               const on = sel && sel.set === ds.key && sel.model === f.model;
               return html`<tr key=${ds.key + f.model} class=${"pick" + (on ? " best" : "")} onClick=${() => act.setOrders({ sel: { set: ds.key, model: f.model } })} title="Show this fit in the plot">
-                <td>${m.name}</td><td class="n">${f.n}</td>
+                <td>${O.modelLabel(modelOf(ds, f), spec.binders)}</td><td class="n">${f.n}</td>
                 ${!Number.isFinite(f.bic) ? html`<td colspan=${cols - 2} class="muted">${f.problem}</td>` : html`
                 ${f.orders.map((v, j) => html`<td class="n" title=${f.dropped.includes(j) ? "constant in these data: not separable from k" : ""}>${f.dropped.includes(j) ? "n/a" : pm(v, f.se[j])}</td>`)}
-                ${hasInh && html`<td class="mono small">${inhText(f)}</td>`}
+                ${hasBind && html`<td class="mono small bindcell">${bindText(f, spec.binders).split(" · ").map((x, i) => html`${i ? html`<br/>` : ""}${x}`)}</td>`}
                 <td class="n">${f.bic.toFixed(1)}</td><td class="n">${f.delta.toFixed(1)}</td>
                 <td>${f.delta === 0 ? html`<span class="pill good">lowest BIC</span>` : ""}${f.problem ? html` <span class="pill warn" title=${f.problem}>check</span>` : ""}</td>`}
               </tr>`;
@@ -1315,7 +1346,7 @@ function OrderResultsPanel({ act, OR, o }) {
           ];
         })}</tbody>
       </table></div>
-      <div class="small muted">Each interval between two samples that doesn't span an addition gives one equation ln R = ln k + Σ n ln[Y] (− ln(1 + K[I]) or + d ln[I]). BIC = n ln(SSE/n) + p ln n, p counting k: compare models within a data set; lower wins, ΔBIC over 6 is strong evidence. n/a: the concentration is constant in that data set, so its order can't be separated from k. Rate ratio: the interval just before and just after each addition, ln(R₂/R₁) = Σ n ln(Y₂/Y₁), solved without the other intervals and without errors. A sample taken exactly at an addition time counts as after the addition.</div>`}
+      <div class="small muted">Each rate (between samples, not across an addition) is one equation ln R = ln k + Σ n ln[Y] − ln(1 + Σ K[X]). BIC = n ln(SSE/n) + p ln n, p counting k: compare models within a data set; lower wins, ΔBIC over 6 is strong evidence. K → 0: no sign of binding; K → ∞: the catalyst is bound throughout, so only ratios of K's are determined. n/a: the concentration is constant in that data set, so its order can't be separated from k. Rate ratio: the rate just before and just after each addition, ln(R₂/R₁) = Σ n ln(Y₂/Y₁), without the other rates and without errors.${auto ? ` Min rate used: ${fmt(auto.minRate, 3)}${auto.auto.rate ? " (auto, first file)" : ""}.` : ""}</div>`}
     </div>
   </section>`;
 }
@@ -1376,14 +1407,14 @@ function OrderPlotPanel({ act, OR, o, tick }) {
     });
   }, [sel && sel.set, sel && sel.ds, view, t]);
   if (!sel) return null;
-  const m = O.ORDER_MODELS.find((x) => x.id === sel.model);
+  const label = O.modelLabel(modelOf(sel.ds, sel.fit), setup.spec.binders);
   return html`<section class="panel">
-    <div class="panel-h"><h2>${sel.ds.name} · ${m.name}</h2><span class="hint">click a model row above to show it</span><span class="spacer"></span>
+    <div class="panel-h"><h2>${sel.ds.name} · ${label}</h2><span class="hint">click a model row above to show it</span><span class="spacer"></span>
       <div class="tabs" role="group" aria-label="Plot">${[["time", "Rate vs time"], ["parity", "Model vs observed"]].map(([id, l]) => html`<button class="tab" aria-pressed=${view === id} aria-selected=${view === id} onClick=${() => act.setOrders({ view: id })}>${l}</button>`)}</div></div>
     <div class="panel-b">
       ${!Number.isFinite(sel.fit.bic) && html`<div class="note">${sel.fit.problem}</div>`}
-      <${Plot} traces=${traces} layout=${layout} label=${`Rates of ${sel.ds.name} with the ${m.name} fit`} />
-      <div class="small muted">${view === "time" ? "Dots: rates between samples, at the interval midpoint · lines: the fitted rate law · open circles: intervals left out (hover for why) · dotted lines: additions." : "Each used interval's fitted rate against its observed rate (log axes); points on the dashed line are fitted exactly."}</div>
+      <${Plot} traces=${traces} layout=${layout} label=${`Rates of ${sel.ds.name} with the ${label} fit`} />
+      <div class="small muted">${view === "time" ? "Dots: rates, at the mean time of their samples · lines: the fitted rate law · open circles: rates left out (hover for why) · dotted lines: additions." : "Each used rate's fitted value against its observed value (log axes); points on the dashed line are fitted exactly."}</div>
     </div>
   </section>`;
 }
@@ -1393,15 +1424,16 @@ function OrderIntervalsPanel({ OR, o }) {
   const sel = orderSelection(o, OR.sets);
   if (!sel) return null;
   const spec = setup.spec;
+  const extra = spec.binders.map((x, j) => ({ x, j })).filter(({ x }) => !spec.terms.some((t) => t.species === x.species));
   const rows = sel.ds.res.intervals.flatMap((iv) => iv.rows.map((r) => ({ ...r, file: iv.file })));
   const many = sel.ds.files.length > 1;
   return html`<section class="panel">
     <details class="panel-b">
-      <summary>Intervals of ${sel.ds.name} (${sel.ds.res.used.length} used of ${rows.length})</summary>
+      <summary>Rates of ${sel.ds.name} (${sel.ds.res.used.length} used of ${rows.length})</summary>
       <div class="tablewrap" style=${{ maxHeight: "380px", marginTop: "8px" }}><table>
-        <thead><tr>${many && html`<th>File</th>`}<th class="n">t₀</th><th class="n">t₁</th><th class="n">rate</th>${spec.terms.map((x) => html`<th class="n">${x.species}</th>`)}${spec.inhibitor.length > 0 && html`<th class="n">[I]</th>`}<th>Used</th></tr></thead>
+        <thead><tr>${many && html`<th>File</th>`}<th class="n">t₀</th><th class="n">t₁</th><th class="n">rate</th>${spec.terms.map((x) => html`<th class="n">${x.species}</th>`)}${extra.map(({ x }) => html`<th class="n">${x.species}</th>`)}<th>Used</th></tr></thead>
         <tbody>${rows.map((r, i) => html`<tr key=${i} class=${r.used ? "" : "muted"}>${many && html`<td>${r.file}</td>`}<td class="n">${fmt(r.t0, 5)}</td><td class="n">${fmt(r.t1, 5)}</td><td class="n">${Number.isFinite(r.R) ? fmt(r.R, 4) : ""}</td>
-          ${spec.terms.map((_, j) => html`<td class="n">${r.x.length ? fmt(r.x[j], 4) : ""}</td>`)}${spec.inhibitor.length > 0 && html`<td class="n">${Number.isFinite(r.I) ? fmt(r.I, 4) : ""}</td>`}
+          ${spec.terms.map((_, j) => html`<td class="n">${r.x.length ? fmt(r.x[j], 4) : ""}</td>`)}${extra.map(({ j }) => html`<td class="n">${r.b.length ? fmt(r.b[j], 4) : ""}</td>`)}
           <td>${r.used ? "yes" : html`<span class="small">${r.reason}</span>`}</td></tr>`)}</tbody>
       </table></div>
     </details>

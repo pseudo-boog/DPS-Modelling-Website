@@ -23,9 +23,10 @@ const load = (stem) => {
 const SPEC = {
   rate: { species: "Prod", sign: 1 },
   terms: [{ species: "ArBr", source: "measured" }, { species: "PhMgBr", source: "measured" }, { species: "Cat", source: "charged" }],
-  inhibitor: [{ species: "Prod", source: "measured" }],
-  ...O.ORDER_DEFAULTS,
+  binders: [{ species: "Prod", source: "measured" }],
+  minRate: 2e-5, minConc: 2e-3, minInhib: 1e-3, window: 2, // the reference analysis' thresholds (M, min)
 };
+const MODEL = { power: "power", power_inh: "pow:Prod", sat_inh: "sat:Prod" };
 
 // 1. linear algebra
 {
@@ -48,7 +49,7 @@ for (const [stem, want] of Object.entries(refIv)) {
   const rows = O.rateIntervals(f.table, f.events, SPEC).filter((r) => r.used);
   let worst = 0;
   const same = rows.length === want.length;
-  if (same) rows.forEach((r, i) => [r.t, r.R, r.x[0], r.x[1], r.x[2], r.I].forEach((v, q) => { worst = Math.max(worst, Math.abs(v - want[i][q]) / Math.max(Math.abs(want[i][q]), 1e-12)); }));
+  if (same) rows.forEach((r, i) => [r.t, r.R, r.x[0], r.x[1], r.x[2], r.b[0]].forEach((v, q) => { worst = Math.max(worst, Math.abs(v - want[i][q]) / Math.max(Math.abs(want[i][q]), 1e-12)); }));
   check(`intervals ${stem}`, same && worst < 1e-12, `${rows.length} vs ${want.length}, max rel dev ${worst.toExponential(1)}`);
 }
 
@@ -63,9 +64,9 @@ for (const ref of refFits) {
     check(`${ref.set} rate ratio`, ok, rr ? `${rr.orders.map((v) => v.toFixed(4)).join(" ")} vs ${ref.orders.map((v) => v.toFixed(4)).join(" ")}` : "missing");
     continue;
   }
-  const fit = res.fits.find((f) => f.model === ref.model);
-  const got = [...fit.orders, ...(fit.inh ? [fit.inh.value] : [])];
-  const gse = [...fit.se, ...(fit.inh ? [fit.inh.se] : [])];
+  const fit = res.fits.find((f) => f.model === MODEL[ref.model]);
+  const got = [...fit.orders, ...fit.binding.map((b) => b.value)];
+  const gse = [...fit.se, ...fit.binding.map((b) => b.se)];
   // saturating inhibition: an iterative fit on both sides (golden section over K here, scipy's trust region there)
   const sat = ref.model === "sat_inh";
   const tol = sat ? 1e-6 : 1e-9;
@@ -83,19 +84,19 @@ for (const ref of refFits) {
   check("single OFAT run: catalyst order not identifiable", p.dropped.includes(2) && Number.isNaN(p.orders[2]) && Number.isFinite(p.orders[0]) && p.p === 3, `dropped ${p.dropped}`);
   check("single OFAT run: no rate-ratio solution", res.rateRatio === null);
   // no inhibitor: only the power law
-  const r2 = O.analyseDataSet([f], { ...SPEC, inhibitor: [] });
+  const r2 = O.analyseDataSet([f], { ...SPEC, binders: [] });
   check("no inhibitor: power law only", r2.fits.length === 1 && r2.fits[0].model === "power");
   // K -> 0 when the data have no inhibition: simulated power-law data
   const T = [], Pc = [], A = [], B = [];
   let a = 0.1, b = 0.15, pr = 0;
   for (let i = 0; i <= 40; i++) { T.push(i * 2); A.push(a); B.push(b); Pc.push(pr); for (let s = 0; s < 200; s++) { const r = 0.5 * a * b * 0.01; a -= r; b -= r; pr += r; } }
   const tab = { columns: ["time", "A", "B", "P"], nrows: T.length, data: { time: Float64Array.from(T), A: Float64Array.from(A), B: Float64Array.from(B), P: Float64Array.from(Pc) } };
-  const spec = { rate: { species: "P", sign: 1 }, terms: [{ species: "A", source: "measured" }, { species: "B", source: "measured" }], inhibitor: [{ species: "P", source: "measured" }], minRate: 0, minConc: 0, minInhib: 0 };
+  const spec = { rate: { species: "P", sign: 1 }, terms: [{ species: "A", source: "measured" }, { species: "B", source: "measured" }], binders: [{ species: "P", source: "measured" }], minRate: 0, minConc: 0, minInhib: 0 };
   const rs = O.analyseDataSet([{ name: "sim", table: tab, events: [] }], spec);
-  const sat = rs.fits.find((x) => x.model === "sat_inh");
+  const sat = rs.fits.find((x) => x.model === "sat:P");
   const pw = rs.fits.find((x) => x.model === "power");
   check("no inhibition in the data: saturating model costs BIC over the power law", sat.bic > pw.bic, rs.fits.map((x) => `${x.model} ${x.bic.toFixed(1)}`).join(", "));
-  check("no inhibition in the data: K small or -> 0", sat.inh.limit === "zero" || sat.inh.value < 1, `K ${sat.inh.value} ${sat.inh.limit}`);
+  check("no inhibition in the data: K small or -> 0", sat.binding[0].limit === "zero" || sat.binding[0].value < 1, `K ${sat.binding[0].value} ${sat.binding[0].limit}`);
   check("finite differences of A·B data give orders near 1, 1", Math.abs(pw.orders[0] - 1) < 0.05 && Math.abs(pw.orders[1] - 1) < 0.05, pw.orders.map((v) => v.toFixed(3)).join(", "));
   // rate ratio needs as many additions as orders
   const d1 = load("sys1_DPS");
@@ -115,7 +116,50 @@ for (const ref of refFits) {
   check("default rate species without a product: consumption of a substrate", O.defaultRateSpecies(noP).sign === -1, JSON.stringify(O.defaultRateSpecies(noP)));
 }
 
-// 5. runs without additions in the mechanism fitting (OFAT): no events in the model, simulation runs
+// 5. rate windows, automatic thresholds, several species binding the catalyst
+{
+  const f = load("sys1_DPS");
+  const rows = O.rateIntervals(f.table, f.events, { ...SPEC, window: 3 });
+  const T = f.table.data.time, P = f.table.data.Prod;
+  const r0 = rows[0], idx = [0, 1, 2];
+  const tm = (T[0] + T[1] + T[2]) / 3, pm = (P[0] + P[1] + P[2]) / 3;
+  const slope = idx.reduce((a, i) => a + (T[i] - tm) * (P[i] - pm), 0) / idx.reduce((a, i) => a + (T[i] - tm) ** 2, 0);
+  check("window of 3 samples: least-squares slope and mean concentration", close(r0.R, slope, 1e-12) && close(r0.x[0], (f.table.data.ArBr[0] + f.table.data.ArBr[1] + f.table.data.ArBr[2]) / 3, 1e-12) && r0.n === 3);
+  check("windows never contain an addition", rows.every((r) => r.reason.startsWith("spans") || !f.events.some((e) => r.t0 < e.t && e.t <= r.t1)));
+  check("neighbouring windows share their end sample", rows.filter((r) => !r.reason.startsWith("spans")).slice(0, 4).every((r, i, a) => i === 0 || r.t0 === a[i - 1].t1));
+  // automatic thresholds don't depend on units: mM and seconds give the same orders as M and minutes
+  const auto = { ...SPEC, minRate: "", minConc: "", minInhib: "" };
+  const scaled = { ...f.table, data: { ...f.table.data, time: f.table.data.time.map((v) => v * 60) } };
+  for (const c of ["ArBr", "PhMgBr", "Prod", "Cat"]) scaled.data[c] = f.table.data[c].map((v) => v * 1000);
+  const ev2 = O.additionEvents(E.prepareReAdditions(E.parsePyJson(fs.readFileSync(path.join(REF, "sys1_DPS_re_add.json"), "utf8")).map((e) => e.map((x) => ({ ...x, mmol: Number(x.mmol) * 1000, time_re_add: Number(x.time_re_add) * 60 }))), 0).events);
+  const a = O.analyseDataSet([f], auto), b = O.analyseDataSet([{ name: "scaled", table: scaled, events: ev2 }], auto);
+  const fa = a.fits.find((x) => x.model === "sat:Prod"), fb = b.fits.find((x) => x.model === "sat:Prod");
+  check("automatic thresholds: same intervals and orders in mM and seconds", a.used.length === b.used.length && fa.orders.every((v, i) => close(v, fb.orders[i], 1e-6)) && close(fa.binding[0].value, fb.binding[0].value * 1000, 1e-5),
+    `${a.used.length}/${b.used.length} K ${fa.binding[0].value.toFixed(3)} vs ${(fb.binding[0].value * 1000).toFixed(3)}`);
+  // two species binding the catalyst: R = k [A][B][cat] / (1 + K_A[A] + K_E[E]) with A + B -> E, K_A = 40, K_E = 15.
+  // In one run E = A0 - A, so K_A and K_E can't be told apart; three runs with different A0 and E0, pooled, can.
+  const cat = 0.002, k = 30, KA = 40, KE = 15, dt = 0.01;
+  const run = (A, Bc, Ec, name) => {
+    const tt = [], cols = { A: [], B: [], E: [] };
+    for (let i = 0; i <= 60; i++) {
+      tt.push(i * 5); cols.A.push(A); cols.B.push(Bc); cols.E.push(Ec);
+      for (let s = 0; s < 500; s++) { const r = k * A * Bc * cat / (1 + KA * A + KE * Ec); A -= r * dt; Bc -= r * dt; Ec += r * dt; }
+    }
+    const table = { columns: ["time", "A", "B", "E", "cat"], nrows: tt.length, data: { time: Float64Array.from(tt), A: Float64Array.from(cols.A), B: Float64Array.from(cols.B), E: Float64Array.from(cols.E), cat: Float64Array.from(tt.map((_, i) => (i ? NaN : cat))) } };
+    return { name, table, events: [] };
+  };
+  const runs = [run(0.1, 0.12, 0, "r1"), run(0.05, 0.12, 0.06, "r2"), run(0.15, 0.2, 0, "r3")];
+  const spec2 = { rate: { species: "E", sign: 1 }, terms: [{ species: "A", source: "measured" }, { species: "B", source: "measured" }], binders: [{ species: "A", source: "measured" }, { species: "E", source: "measured" }], minRate: "", minConc: "", minInhib: "", window: 3 };
+  const r2 = O.analyseDataSet(runs, spec2);
+  const all = r2.fits.find((x) => x.model === "sat:all");
+  const ids = r2.fits.map((x) => x.model).join(", ");
+  check("binder models: power, × [E]^d, each K alone, both together", ids === "power, pow:E, sat:A, sat:E, sat:all", ids);
+  check("both binders together fit best", all.delta === 0, r2.fits.map((x) => `${x.model} ${x.bic.toFixed(0)}`).join(", "));
+  check("both binders: orders and K's recovered", Math.abs(all.orders[0] - 1) < 0.05 && Math.abs(all.orders[1] - 1) < 0.05 && Math.abs(all.binding[0].value / KA - 1) < 0.1 && Math.abs(all.binding[1].value / KE - 1) < 0.1,
+    `A ${all.orders[0].toFixed(3)} B ${all.orders[1].toFixed(3)} K_A ${all.binding[0].value.toFixed(1)} ± ${all.binding[0].se.toFixed(1)} K_E ${all.binding[1].value.toFixed(1)} ± ${all.binding[1].se.toFixed(1)}`);
+}
+
+// 6. runs without additions in the mechanism fitting (OFAT): no events in the model, simulation runs
 {
   const f = load("sys1_OFAT_std");
   const m = E.makeMechanism("base", [{ rct: "ArBr + Cat -> c1" }, { rct: "c1 + PhMgBr -> c2" }, { rct: "c2 -> Prod + Cat" }]);

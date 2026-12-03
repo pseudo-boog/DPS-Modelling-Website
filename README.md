@@ -37,25 +37,33 @@ The Results tab ranks every fitted mechanism by the Bayesian information criteri
 - SSE always falls when a mechanism gains steps, so compare mechanisms with BIC (or the F-test), not SSE alone.
 
 ## Orders (rate-law regression)
-Every interval between two samples that does not span an addition gives one rate, R = ±Δ[X]/Δt, and one equation
-ln R = ln k + Σ n_j ln[Y_j]. A DPS run (each addition changes the concentrations independently) or several OFAT runs
+Every rate between samples that does not span an addition gives one equation ln R = ln k + Σ n_j ln[Y_j]
+(− ln(1 + Σ K_i [X_i])). A DPS run (each addition changes the concentrations independently) or several OFAT runs
 pooled together (one k) over-determine the orders, which are fitted by least squares with standard errors:
-- **Rate law panel**: the species the rate is taken from (formed or consumed), and for every other species whether it
-  gets an order, counts towards an inhibitor [I], and whether its concentration is *measured* (mean of the two samples)
-  or *charged + additions* (first-row value, e.g. the catalyst loading, carried through every addition's dilution and
-  added amount, the same arithmetic as the model's events). Defaults: rate from the product, orders in the other
-  columns, [I] = the product.
-- **Models**: power law k Π[Y]ⁿ; × [I]ᵈ; and saturating inhibition k Π[Y]ⁿ / (1 + K[I]) (the minimum over K is found
-  by scanning K and solving the linear part exactly, so it is global; K → 0 and K → ∞ are reported as limits).
-  BIC = n ln(SSE/n) + p ln n compares the models within a data set; all models of a data set use the same intervals.
-- **Rate ratio** (DPS runs): the interval just before and just after each addition, ln(R₂/R₁) = Σ n ln(Y₂/Y₁),
+- **Rate law panel**: the species the rate is taken from (formed or consumed) and, for every species, whether it gets
+  an order, whether it may **bind the catalyst** (product inhibition, a substrate that saturates the catalyst, an
+  additive), and whether its concentration is *measured* (mean of the samples) or *charged* (first-row value, e.g. the
+  catalyst loading, carried through every addition's dilution and added amount, the same arithmetic as the model's
+  events). Defaults: rate from the product, orders in the species present at the start and the catalyst (charged),
+  the product may bind the catalyst.
+- **Models**: the power law k Π[Y]ⁿ; for each species that may bind the catalyst, × [X]ᵈ (if it has no order) and
+  ÷ (1 + K[X]); with several, all together ÷ (1 + Σ K[X]) (a species can have an order and a K). If a species binds
+  the catalyst reversibly, the free catalyst is the fraction 1/(1 + Σ K[X]) of the total. For fixed K's the model is
+  linear, so the sum of squares is minimised over ln K only (one K: grid + golden section; several: Levenberg-Marquardt
+  from several starts); K → 0 and K → ∞ are reported as limits (K → ∞: only ratios of K's are determined).
+  BIC = n ln(SSE/n) + p ln n compares the models within a data set; all models of a data set use the same rates.
+- **Samples per rate**: 2 = consecutive samples (finite differences); 3–7 = the slope of a straight line through that
+  many samples, for noisy data.
+- **Thresholds**: rates and concentrations at or below them are left out. Empty = automatic, relative to each file
+  (2% of the largest rate, 2% of each ordered species' largest value, 1% of each binder's), so they work in any units.
+- **Rate ratio** (DPS runs): the rate just before and just after each addition, ln(R₂/R₁) = Σ n ln(Y₂/Y₁),
   solved exactly for as many additions as orders (least squares if more).
 - **Data sets**: by default runs with additions are fitted one by one and runs without additions are pooled. A
   concentration that is constant in a data set (the catalyst of a single OFAT run) is reported as n/a, since its order
-  can't be separated from k. Intervals with a rate, measured concentration or [I] at or below the thresholds are left out.
+  can't be separated from k.
 - Downloads `order_regression.csv` and `rate_intervals.csv` (also in the saved session's `results/`).
-- [I] is whatever species you pick: with the product standing in for a by-product formed with it, product and
-  by-product inhibition can't be told apart (an experiment with the by-product added can, via *charged + additions*).
+- With the product standing in for a by-product formed with it, product and by-product inhibition can't be told apart
+  (an experiment with the by-product added can, via *charged*).
 
 ## Sessions
 *Save session* writes a zip with the desktop app's `output/<date>` layout (`time_courses/`, `models/`, `results/`);
@@ -76,7 +84,7 @@ pooled together (one k) over-determine the orders, which are fitted by least squ
 `node test/test_engine.mjs` compares against reference output of the real desktop app and COPASI in `test/ref/`
 (model text, simulations, COPASI's objective, statistics, F-tests). `node test/test_orders.mjs` checks the Orders tab's
 rates, fits, standard errors, BIC and rate ratios against a numpy/scipy analysis of synthetic DPS and OFAT runs
-(`test/make_orders_ref.py`, `test/ref/orders/`). `node test/test_methods.mjs` runs every optimizer
+(`test/make_orders_ref.py`, `test/ref/orders/`), and that two catalyst-binding species are recovered from simulated data. `node test/test_methods.mjs` runs every optimizer
 next to real COPASI's results; `copasi-wasm/xcheck.py` shows that, driven by COPASI's own objective, the compiled
 optimizers reproduce python-copasi 4.48 runs to 10 digits.
 
