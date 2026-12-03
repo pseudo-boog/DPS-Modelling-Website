@@ -159,7 +159,30 @@ for (const ref of refFits) {
     `A ${all.orders[0].toFixed(3)} B ${all.orders[1].toFixed(3)} K_A ${all.binding[0].value.toFixed(1)} ± ${all.binding[0].se.toFixed(1)} K_E ${all.binding[1].value.toFixed(1)} ± ${all.binding[1].se.toFixed(1)}`);
 }
 
-// 6. runs without additions in the mechanism fitting (OFAT): no events in the model, simulation runs
+// 6. nested models are never worse than the models they contain: ÷ (1 + K[X]) is the power law at K = 0, and
+// ÷ (1 + Σ K[X]) contains each binder alone. A binder that is also an order term makes K -> ∞ the same as the
+// power law too, so the sum of squares has the power law's value at both ends of the K range.
+{
+  const ms = (s) => ({ species: s, source: "measured" }), ch = (s) => ({ species: s, source: "charged" });
+  let checked = 0, worse = [];
+  for (const stem of ["sys1_DPS", "sys2_DPS", "sys3_DPS2"]) {
+    const f = load(stem);
+    for (const binders of [["ArBr"], ["Prod"], ["PhMgBr", "Prod"], ["ArBr", "PhMgBr", "Prod"]]) for (const window of [2, 3]) {
+      const spec = { rate: { species: "Prod", sign: 1 }, terms: [ms("ArBr"), ms("PhMgBr"), ch("Cat")], binders: binders.map(ms), minRate: "", minConc: "", minInhib: "", window };
+      const res = O.analyseDataSet([f], spec);
+      const pw = res.fits.find((x) => x.model === "power");
+      for (const ft of res.fits) {
+        if (!Number.isFinite(ft.sse)) continue;
+        checked++;
+        if (ft.sse > pw.sse * (1 + 1e-9)) worse.push(`${stem} ${binders} w${window} ${ft.model} vs power`);
+        if (ft.model === "sat:all") for (const one of res.fits.filter((x) => x.kind === "sat" && x.model !== "sat:all")) if (ft.sse > one.sse * (1 + 1e-9)) worse.push(`${stem} ${binders} w${window} all vs ${one.model}`);
+      }
+    }
+  }
+  check("no fit is worse than a model it contains (power law, single binders)", worse.length === 0, `${checked} fits${worse.length ? ": " + worse.slice(0, 3).join("; ") : ""}`);
+}
+
+// 7. runs without additions in the mechanism fitting (OFAT): no events in the model, simulation runs
 {
   const f = load("sys1_OFAT_std");
   const m = E.makeMechanism("base", [{ rct: "ArBr + Cat -> c1" }, { rct: "c1 + PhMgBr -> c2" }, { rct: "c2 -> Prod + Cat" }]);

@@ -347,7 +347,7 @@ export function fitOrderModel(rows, nTerms, model, init = null) {
     const z = y.map((v, i) => { let s = 1; for (let q = 0; q < m; q++) s += Math.exp(lK[q]) * B[q][i]; return v + Math.log(s); });
     return lstsq(X0, z);
   };
-  const range = B.map((col) => { const mx = Math.max(...col), mn = Math.min(...col); return [Math.log(1e-3 / mx), Math.log(1e3 / Math.max(mn, mx * 1e-9))]; });
+  const range = B.map((col) => { const mx = Math.max(...col), mn = Math.min(...col); return [Math.log(1e-6 / mx), Math.log(1e3 / Math.max(mn, mx * 1e-9))]; });
   const golden = (f, a, b) => {
     const gr = (Math.sqrt(5) - 1) / 2;
     let c = b - gr * (b - a), d = a + gr * (b - a), fc = f(c), fd = f(d);
@@ -357,27 +357,21 @@ export function fitOrderModel(rows, nTerms, model, init = null) {
     }
     return (a + b) / 2;
   };
-  // one ln K at a time: grid over its range (K = 0 included), golden section in the bracket of every local minimum
-  // of the grid and around the current value; never worse than the current value
+  // one ln K at a time. Candidates: K = 0 (the model without this binder), the golden-section minimum in the bracket of
+  // every local minimum of a grid over ln K, the current value, and the top of the range (K -> infinity). The lowest
+  // sum of squares wins; K = 0 wins ties, so a K is only reported when it fits better than leaving it out.
   const line = (lK, q, steps) => {
     const [lo, hi] = range[q];
     const f = (v) => { const t = lK.slice(); t[q] = v; return sseAt(t).sse; };
     const h = (hi - lo) / steps;
     const s = [];
     for (let g = 0; g <= steps; g++) s.push(f(lo + h * g));
-    const s0 = f(-Infinity);
-    let bi = 0;
-    s.forEach((v, g) => { if (v < s[bi]) bi = g; });
-    if (bi === 0 && s0 <= s[0] * (1 + 1e-12)) return { v: -Infinity, limit: "zero" };
-    if (bi === steps) return { v: hi, limit: "infinite" };
-    const brackets = [];
-    for (let g = 1; g < steps; g++) if (s[g] <= s[g - 1] && s[g] <= s[g + 1]) brackets.push([lo + h * (g - 1), lo + h * (g + 1)]);
-    if (Number.isFinite(lK[q]) && lK[q] > lo && lK[q] < hi) brackets.push([Math.max(lo, lK[q] - h), Math.min(hi, lK[q] + h)]);
-    let best = { v: lo + h * bi, s: s[bi] };
-    for (const [a, b] of brackets) { const v = golden(f, a, b), sv = f(v); if (sv < best.s) best = { v, s: sv }; }
-    if (Number.isFinite(lK[q]) || lK[q] === -Infinity) { const cur = f(lK[q]); if (cur < best.s) best = { v: lK[q], s: cur }; }
-    if (s0 <= best.s) return { v: -Infinity, limit: "zero" };
-    return { v: best.v, limit: null };
+    let best = { v: -Infinity, s: f(-Infinity), limit: "zero" };
+    const offer = (v, sv, limit) => { if (sv < best.s * (1 - 1e-12)) best = { v, s: sv, limit }; };
+    for (let g = 1; g < steps; g++) if (s[g] <= s[g - 1] && s[g] <= s[g + 1]) { const v = golden(f, lo + h * (g - 1), lo + h * (g + 1)); offer(v, f(v), null); }
+    if (Number.isFinite(lK[q]) && lK[q] > lo && lK[q] < hi) { const v = golden(f, Math.max(lo, lK[q] - h), Math.min(hi, lK[q] + h)); offer(v, f(v), null); offer(lK[q], f(lK[q]), null); }
+    offer(hi, s[steps], "infinite");
+    return best;
   };
   let lK, limits;
   if (m === 1) {
@@ -429,12 +423,15 @@ export function fitOrderModel(rows, nTerms, model, init = null) {
     } else starts.push(range.map(([a, b]) => (a + b) / 2));
     let best = null;
     for (const st of starts) { const r = lm(st); if (!best || r.s < best.s) best = r; }
+    // the nested models: no binder at all, and each binder alone (its single-binder K, the others 0)
+    const nested = [range.map(() => -Infinity), ...(init || []).map((v, q) => range.map((_, r) => (r === q ? v : -Infinity)))];
+    for (const t of nested) { const sv = sse(t); if (sv < best.s * (1 - 1e-12)) best = { t: t.slice(), s: sv }; }
     lK = best.t;
     limits = lK.map(() => null);
     let prev = sse(lK);
     for (let sweep = 0; sweep < 20; sweep++) {
       for (let q = 0; q < m; q++) { const r = line(lK, q, 60); lK[q] = r.v; limits[q] = r.limit; }
-      const r = lm(lK); if (r.s < sse(lK)) lK = r.t;
+      const r = lm(lK); if (r.s < sse(lK) * (1 - 1e-12)) lK = r.t;
       const now = sse(lK);
       if (prev - now <= 1e-12 * now) break;
       prev = now;
