@@ -13,10 +13,14 @@
 //     1/(1 + K[X]): the free-catalyst fraction when they bind it reversibly; each alone and all together
 //   * least squares on ln R, standard errors from the covariance, BIC = n ln(SSE/n) + p ln n
 //   * the rate-ratio solution across additions: ln(R_after/R_before) = Σ n_j ln(Y_after/Y_before)
-// Plain ES module with no dependencies: used by the page and by Node tests.
+//   * or fitted to the concentration curve of the rate species: the rate law integrated between samples (each
+//     segment between additions from its own fitted starting value) - uses every sample, so slow effects late
+//     in a run (inhibition, deactivation) show up even where single rates are lost in the noise
+//   * species that deactivate the catalyst: the active catalyst decays as d[cat]/dt = -kd [X] [cat]
+// Plain ES module with no dependencies: used by the page (in orders-worker.js) and by Node tests.
 
 /** Settings of the Orders tab; empty thresholds are automatic (relative to each file's data). */
-export const ORDER_DEFAULTS = { minRate: "", minConc: "", minInhib: "", window: "2" };
+export const ORDER_DEFAULTS = { minRate: "", minConc: "", minInhib: "", window: "2", fitTo: "curves" };
 
 const num = (v) => Number(String(v)); // PyNum, number or string
 
@@ -206,7 +210,7 @@ function rateWindows(table, events, spec) {
       ts.forEach((v, q) => { sxy += (v - t) * (ys[q] - ym); sxx += (v - t) * (v - t); });
       slope = sxy / sxx;
     }
-    return { t0, t1, t, n: idx.length, R: spec.rate.sign * slope, x: spec.terms.map((x) => at(x, idx, t)), b: binders.map((x) => at(x, idx, t)), span: null };
+    return { t0, t1, t, n: idx.length, idx, R: spec.rate.sign * slope, x: spec.terms.map((x) => at(x, idx, t)), b: binders.map((x) => at(x, idx, t)), span: null };
   };
   const out = [];
   segs.forEach((seg, k) => {
@@ -255,7 +259,7 @@ export function rateIntervals(table, events, spec) {
   const th = thresholdsFor(table, spec, rows);
   const binders = spec.binders || [];
   const out = rows.map((r) => {
-    const row = { t0: r.t0, t1: r.t1, t: r.t, n: r.n, R: r.R, x: r.x, b: r.b, used: false, reason: "" };
+    const row = { t0: r.t0, t1: r.t1, t: r.t, n: r.n, idx: r.idx, R: r.R, x: r.x, b: r.b, used: false, reason: "" };
     if (r.span) { row.reason = `spans the addition at ${r.span.t}`; return row; }
     if (!(r.t1 > r.t0)) { row.reason = "time does not increase"; return row; }
     if (!(r.R > th.minRate)) { row.reason = `rate ≤ ${short(th.minRate)}`; return row; }
@@ -287,19 +291,126 @@ const isConstant = (col) => { const lo = Math.min(...col), hi = Math.max(...col)
 export function orderModels(spec) {
   const binders = spec.binders || [];
   const terms = spec.terms.map((x) => x.species);
+  const deacts = spec.deactivators || [];
   const models = [{ id: "power", kind: "power", bind: [] }];
   binders.forEach((b, j) => { if (!terms.includes(b.species)) models.push({ id: `pow:${b.species}`, kind: "pow", bind: [j] }); });
   binders.forEach((b, j) => models.push({ id: `sat:${b.species}`, kind: "sat", bind: [j] }));
   if (binders.length > 1) models.push({ id: "sat:all", kind: "sat", bind: binders.map((_, j) => j) });
-  for (const m of models) m.names = m.bind.map((j) => binders[j].species);
+  // species that deactivate the catalyst (all of them together), added to the power law and to each binding model
+  if (deacts.length) {
+    const dq = deacts.map((_, q) => q);
+    models.push({ id: "power+d", kind: "power", bind: [], deact: dq });
+    binders.forEach((b, j) => models.push({ id: `sat:${b.species}+d`, kind: "sat", bind: [j], deact: dq }));
+    if (binders.length > 1) models.push({ id: "sat:all+d", kind: "sat", bind: binders.map((_, j) => j), deact: dq });
+  }
+  for (const m of models) { m.deact = m.deact || []; m.names = m.bind.map((j) => binders[j].species); m.dnames = m.deact.map((q) => deacts[q].species); }
   return models;
 }
 /** A model's name as shown in the table (unicode) or written to CSV (ascii). */
 export function modelLabel(model, binders, ascii = false) {
-  const names = model.bind.map((j) => binders[j].species);
-  if (model.kind === "power") return ascii ? "power law" : "Power law";
-  if (model.kind === "pow") return ascii ? `power law x [${names[0]}]^d` : `Power law × [${names[0]}]ᵈ`;
-  return ascii ? `1/(1 + ${names.map((s) => `K_${s}[${s}]`).join(" + ")})` : `÷ (1 + ${names.map((s) => `K[${s}]`).join(" + ")})`;
+  const names = model.names || model.bind.map((j) => binders[j].species);
+  let base;
+  if (model.kind === "power") base = ascii ? "power law" : "Power law";
+  else if (model.kind === "pow") base = ascii ? `power law x [${names[0]}]^d` : `Power law × [${names[0]}]ᵈ`;
+  else base = ascii ? `1/(1 + ${names.map((s) => `K_${s}[${s}]`).join(" + ")})` : `÷ (1 + ${names.map((s) => `K[${s}]`).join(" + ")})`;
+  const d = model.dnames || [];
+  return d.length ? `${base} + deactivation by ${d.join(", ")}` : base;
+}
+
+// ---------------------------------------------------------------- catalyst deactivation
+
+/** The charged catalyst species of a rate law: spec.catalyst, else a charged term named cat... (null if none). */
+export function catalystOf(spec) {
+  if (spec.catalyst) return spec.catalyst;
+  const t = spec.terms.find((x) => x.source === "charged" && /^cat/i.test(x.species));
+  return t ? t.species : null;
+}
+/** Charged value at a sample time: additions at or before it count (a sample at an addition is after it). */
+function chargedAtSample(start, events, species, t) {
+  let c = start;
+  for (const ev of events) {
+    if (!(ev.t > 0) || ev.t > t) continue;
+    const a = ev.adds.find((x) => x.species === species);
+    c = a ? (c * ev.rct + a.mmol) / ev.newVol : c * ev.ratio;
+  }
+  return c;
+}
+
+/**
+ * Active catalyst of a time course when species X_q deactivate it: between samples the active catalyst decays as
+ * d[cat]/dt = -(Σ kd_q [X_q]) [cat] (trapezoid over the samples), additions dilute it and fresh catalyst is active.
+ * Returns {a, c} over the table rows (NaN where a value is missing): a = active, c = charged (no deactivation).
+ * Without a catalyst species both are fractions starting at 1.
+ */
+export function activeCatalyst(table, events, catName, deacts, kds) {
+  const T = table.data.time, N = table.nrows;
+  const a = new Float64Array(N).fill(NaN), c = new Float64Array(N).fill(NaN);
+  const starts = deacts.map((x) => (x.source === "charged" ? startValue(table, x.species) : 0));
+  const val = (q, i) => (deacts[q].source === "measured" ? table.data[deacts[q].species][i] : chargedAtSample(starts[q], events, deacts[q].species, T[i]));
+  const applyEv = (ev, A, C) => {
+    if (!catName) return [A, C];
+    const add = ev.adds.find((x) => x.species === catName);
+    return add ? [(A * ev.rct + add.mmol) / ev.newVol, (C * ev.rct + add.mmol) / ev.newVol] : [A * ev.ratio, C * ev.ratio];
+  };
+  let A = catName ? startValue(table, catName) : 1, C = A, prev = -1, rPrev = 0;
+  for (let i = 0; i < N; i++) {
+    if (!finite(T[i])) continue;
+    const vals = deacts.map((_, q) => val(q, i));
+    if (!vals.every(finite)) continue;
+    const r = vals.reduce((s, v, q) => s + kds[q] * Math.max(v, 0), 0);
+    const evs = events.filter((e) => e.t > 0 && (prev < 0 ? e.t <= T[i] : T[prev] < e.t && e.t <= T[i]));
+    if (prev < 0) for (const ev of evs) [A, C] = applyEv(ev, A, C);
+    else if (!evs.length) A *= Math.exp(-(rPrev + r) / 2 * (T[i] - T[prev]));
+    else {
+      let tc = T[prev], rc = rPrev;
+      for (const ev of evs) { A *= Math.exp(-rc * (ev.t - tc)); [A, C] = applyEv(ev, A, C); tc = ev.t; rc = r; }
+      A *= Math.exp(-r * (T[i] - tc));
+    }
+    a[i] = A; c[i] = C; prev = i; rPrev = r;
+  }
+  return { a, c };
+}
+
+/** Exposure ∫[X]dt of the longest file, for the range of a deactivation constant. */
+function exposure(files, x) {
+  let best = 0;
+  for (const f of files) {
+    const T = f.table.data.time, st = x.source === "charged" ? startValue(f.table, x.species) : 0;
+    let J = 0, pt = NaN, pv = NaN;
+    for (let i = 0; i < f.table.nrows; i++) {
+      const v = x.source === "measured" ? f.table.data[x.species][i] : chargedAtSample(st, f.events, x.species, T[i]);
+      if (!finite(T[i]) || !finite(v)) continue;
+      if (finite(pt)) J += (Math.max(v, 0) + Math.max(pv, 0)) / 2 * (T[i] - pt);
+      pt = T[i]; pv = v;
+    }
+    best = Math.max(best, J);
+  }
+  return best;
+}
+
+/**
+ * Deactivation context for a data set: ln of the active catalyst (when the catalyst is an order term) or of the
+ * surviving fraction (otherwise) for any deactivation constants, averaged over the samples of each item
+ * (rate windows or single samples). items: [{fi, idx: [table rows]}].
+ */
+function deactContext(files, spec, items) {
+  const deacts = spec.deactivators || [];
+  if (!deacts.length) return null;
+  const catName = catalystOf(spec);
+  const catTerm = catName ? spec.terms.findIndex((x) => x.species === catName) : -1;
+  const kdRange = deacts.map((x) => { const J = exposure(files, x); return J > 0 ? [Math.log(1e-3 / J), Math.log(30 / J)] : null; });
+  const lnAct = (kds) => {
+    const per = files.map((f) => activeCatalyst(f.table, f.events, catName, deacts, kds));
+    const act = new Float64Array(items.length), surv = new Float64Array(items.length);
+    items.forEach((it, i) => {
+      const { a, c } = per[it.fi];
+      let sa = 0, ss = 0;
+      for (const r of it.idx) { sa += Math.log(a[r]); ss += Math.log(a[r] / c[r]); }
+      act[i] = sa / it.idx.length; surv[i] = ss / it.idx.length;
+    });
+    return { act, surv };
+  };
+  return { catTerm, lnAct, kdRange, names: deacts.map((x) => x.species) };
 }
 
 /**
@@ -308,18 +419,20 @@ export function modelLabel(model, binders, ascii = false) {
  * left out and reported as such. `init` gives starting ln K values for several binders.
  * Returns {model, kind, n, p, orders, se, binding: [{j, kind: "d"|"K", value, se, limit}], lnk, sse, bic, fitted, dropped, problem}.
  */
-export function fitOrderModel(rows, nTerms, model, init = null) {
+export function fitOrderModel(rows, nTerms, model, init = null, ctx = null) {
   if (typeof model === "string") model = { power: { id: "power", kind: "power", bind: [] }, power_inh: { id: "power_inh", kind: "pow", bind: [0] }, sat_inh: { id: "sat_inh", kind: "sat", bind: [0] } }[model];
+  const deact = model.deact || [];
   const n = rows.length;
-  const base = { model: model.id, kind: model.kind, n, p: 0, orders: Array(nTerms).fill(NaN), se: Array(nTerms).fill(NaN), binding: [], lnk: NaN, sse: NaN, bic: NaN, fitted: [], dropped: [], problem: null };
+  const base = { model: model.id, kind: model.kind, n, p: 0, orders: Array(nTerms).fill(NaN), se: Array(nTerms).fill(NaN), binding: [], deactivation: [], lnk: NaN, sse: NaN, bic: NaN, fitted: [], dropped: [], problem: null };
   if (!n) return { ...base, problem: "no usable intervals" };
   const y = rows.map((r) => Math.log(r.R));
   const L = Array.from({ length: nTerms }, (_, j) => rows.map((r) => Math.log(r.x[j])));
   const keep = [];
   L.forEach((col, j) => { if (isConstant(col)) base.dropped.push(j); else keep.push(j); });
   const B = model.bind.map((j) => rows.map((r) => r.b[j]));
-  const p = 1 + keep.length + model.bind.length;
+  const p = 1 + keep.length + model.bind.length + deact.length;
   if (B.some((col) => isConstant(col))) return { ...base, p, problem: `${(model.names || ["[I]"]).join(", ")} does not change in these data` };
+  if (deact.length && (!ctx || deact.some((q) => !ctx.kdRange[q]))) return { ...base, p, problem: `${(model.dnames || []).join(", ")} is zero throughout` };
   if (n <= p) return { ...base, p, problem: `${n} usable intervals for ${p} parameters` };
   const X0 = rows.map((_, i) => [1, ...keep.map((j) => L[j][i])]);
   const place = (beta, se) => {
@@ -330,7 +443,7 @@ export function fitOrderModel(rows, nTerms, model, init = null) {
   const seOf = (cov, sse) => cov.map((r, i) => Math.sqrt(Math.max(sse / (n - p) * r[i], 0)));
   const collinear = "some terms change together in these data (collinear); their orders are not determined";
 
-  if (model.kind === "power" || model.kind === "pow") {
+  if ((model.kind === "power" || model.kind === "pow") && !deact.length) {
     const X = model.kind === "pow" ? X0.map((r, i) => [...r, Math.log(B[0][i])]) : X0;
     const fit = lstsq(X, y);
     const se = seOf(fit.cov, fit.sse);
@@ -342,12 +455,29 @@ export function fitOrderModel(rows, nTerms, model, init = null) {
 
   // k Π[Y]^n / (1 + Σ K_j [X_j]): for fixed K's the model is linear in ln k and the orders, so the sum of squares
   // is minimised over ln K only (grid, then golden section; several K's one at a time until nothing improves)
-  const m = B.length;
-  const sseAt = (lK) => {
-    const z = y.map((v, i) => { let s = 1; for (let q = 0; q < m; q++) s += Math.exp(lK[q]) * B[q][i]; return v + Math.log(s); });
-    return lstsq(X0, z);
+  // parameters searched: ln K of each binder, then ln kd of each deactivating species. With deactivation the
+  // catalyst column holds ln(active catalyst) (or, without a catalyst order, ln(surviving fraction) is an offset)
+  const mK = B.length, m = mK + deact.length;
+  const catQ = ctx && ctx.catTerm >= 0 ? keep.indexOf(ctx.catTerm) : -1;
+  const design = (lp) => {
+    if (!deact.length) return { X: X0, off: null };
+    const kds = Array(ctx.names.length).fill(0);
+    deact.forEach((q, r) => { kds[q] = Math.exp(lp[mK + r]); });
+    const la = ctx.lnAct(kds);
+    if (catQ >= 0) return { X: X0.map((row, i) => { const c = row.slice(); c[1 + catQ] = la.act[i]; return c; }), off: null };
+    return { X: X0, off: la.surv };
   };
-  const range = B.map((col) => { const mx = Math.max(...col), mn = Math.min(...col); return [Math.log(1e-6 / mx), Math.log(1e3 / Math.max(mn, mx * 1e-9))]; });
+  const sseAt = (lK) => {
+    const { X, off } = design(lK);
+    const z = y.map((v, i) => { let s = 1; for (let q = 0; q < mK; q++) s += Math.exp(lK[q]) * B[q][i]; return v + Math.log(s) - (off ? off[i] : 0); });
+    const fit = lstsq(X, z);
+    fit.X = X; fit.off = off;
+    return fit;
+  };
+  const range = [
+    ...B.map((col) => { const mx = Math.max(...col), mn = Math.min(...col); return [Math.log(1e-6 / mx), Math.log(1e3 / Math.max(mn, mx * 1e-9))]; }),
+    ...deact.map((q) => ctx.kdRange[q]),
+  ];
   const golden = (f, a, b) => {
     const gr = (Math.sqrt(5) - 1) / 2;
     let c = b - gr * (b - a), d = a + gr * (b - a), fc = f(c), fd = f(d);
@@ -438,14 +568,24 @@ export function fitOrderModel(rows, nTerms, model, init = null) {
     }
     limits = lK.map((v, q) => (v === -Infinity ? "zero" : v >= range[q][1] ? "infinite" : null));
   }
-  const K = lK.map((v) => Math.exp(v));
+  const K = lK.slice(0, mK).map((v) => Math.exp(v));
   const fit = sseAt(lK);
+  const X1 = fit.X;
   // covariance from the Jacobian at the optimum (as for scipy's least_squares): SSE/(n-p) · pinv(JᵀJ);
-  // a K at a limit (0 or ∞) is not a free parameter there and gets no error
-  const free = K.map((_, q) => !limits[q]);
-  const J = X0.map((row, i) => {
+  // a K or kd at a limit (0 or ∞) is not a free parameter there and gets no error. The ln kd columns are
+  // numerical derivatives of the model's ln R.
+  const free = lK.map((_, q) => !limits[q]);
+  const kdCols = deact.map((_, r) => {
+    const q = mK + r;
+    if (!free[q]) return null;
+    const h = 1e-5, up = lK.slice(), dn = lK.slice();
+    up[q] += h; dn[q] -= h;
+    const a = design(up), b = design(dn);
+    return rows.map((_, i) => (catQ >= 0 ? fit.beta[1 + catQ] * (a.X[i][1 + catQ] - b.X[i][1 + catQ]) : a.off[i] - b.off[i]) / (2 * h));
+  });
+  const J = X1.map((row, i) => {
     const s = 1 + K.reduce((a, k, q) => a + k * B[q][i], 0);
-    return [...row, ...K.map((k, q) => -k * B[q][i] / s).filter((_, q) => free[q])];
+    return [...row, ...K.map((k, q) => -k * B[q][i] / s).filter((_, q) => free[q]), ...kdCols.filter(Boolean).map((c) => c[i])];
   });
   const C = pinvJtJ(J);
   const se = seOf(C, fit.sse);
@@ -455,14 +595,231 @@ export function fitOrderModel(rows, nTerms, model, init = null) {
     const e = free[q] ? K[q] * se[col++] : NaN;
     return { j, kind: "K", value: limit === "zero" ? 0 : K[q], se: e, limit };
   });
+  const deactivation = deact.map((qd, r) => {
+    const q = mK + r, limit = limits[q], kd = Math.exp(lK[q]);
+    const e = free[q] ? kd * se[col++] : NaN;
+    return { j: qd, kind: "kd", value: limit === "zero" ? 0 : kd, se: e, limit };
+  });
   // a K that goes to infinity means the "1 +" is negligible (the catalyst is always bound): then only the
   // ratios of the other K's to it are determined
   const inf = binding.find((b) => b.limit === "infinite");
   if (inf) for (const b of binding) if (b !== inf && !b.limit) b.rel = { to: inf.j, value: b.value / inf.value, se: b.se / inf.value };
   return {
-    ...base, p, ...place(fit.beta, se), lnk: fit.beta[0], sse: fit.sse, bic: bicOf(fit.sse, n, p), binding,
-    fitted: X0.map((row, i) => Math.exp(row.reduce((a2, v, q) => a2 + v * fit.beta[q], 0)) / (1 + K.reduce((a, k, q) => a + k * B[q][i], 0))),
+    ...base, p, ...place(fit.beta, se), lnk: fit.beta[0], sse: fit.sse, bic: bicOf(fit.sse, n, p), binding, deactivation,
+    fitted: X1.map((row, i) => Math.exp(row.reduce((a2, v, q) => a2 + v * fit.beta[q], 0) + (fit.off ? fit.off[i] : 0)) / (1 + K.reduce((a, k, q) => a + k * B[q][i], 0))),
     problem: fit.rank < X0[0].length ? collinear : null,
+  };
+}
+
+
+// ---------------------------------------------------------------- fits to the concentration curves
+
+/**
+ * The samples of a time course for a fit to its concentration curve: samples with the rate species and every
+ * measured species present, the segment between additions each belongs to (segments need two samples, since their
+ * starting value is fitted), and the term and binder values at each sample.
+ */
+function curveSeries(table, events, spec) {
+  const T = table.data.time;
+  const binders = spec.binders || [], deacts = spec.deactivators || [];
+  const measured = (list) => list.filter((x) => x.source === "measured").map((x) => x.species);
+  const need = [...new Set([spec.rate.species, ...measured(spec.terms), ...measured(binders), ...measured(deacts)])];
+  for (const s of need) if (!table.data[s]) throw new Error(`no "${s}" column`);
+  const starts = {};
+  for (const x of [...spec.terms, ...binders]) if (x.source === "charged") starts[x.species] = startValue(table, x.species);
+  const idx = [], seg = [];
+  let g = 0, prev = -1;
+  for (let i = 0; i < table.nrows; i++) {
+    if (!finite(T[i]) || !need.every((s) => finite(table.data[s][i]))) continue;
+    if (prev >= 0 && events.some((e) => T[prev] < e.t && e.t <= T[i])) g++;
+    idx.push(i); seg.push(g); prev = i;
+  }
+  const count = {};
+  seg.forEach((v) => { count[v] = (count[v] || 0) + 1; });
+  const I = idx.filter((_, k) => count[seg[k]] >= 2), S = seg.filter((v) => count[v] >= 2);
+  const val = (x, i) => (x.source === "measured" ? table.data[x.species][i] : chargedAtSample(starts[x.species], events, x.species, T[i]));
+  return {
+    idx: I, seg: S, t: I.map((i) => T[i]), X: I.map((i) => table.data[spec.rate.species][i]),
+    x: I.map((i) => spec.terms.map((x) => val(x, i))), b: I.map((i) => binders.map((x) => val(x, i))),
+  };
+}
+
+/**
+ * Minimises fn(θ).sse: Levenberg-Marquardt on all parameters from each start (bounded ones clamped to their range,
+ * -Infinity = held at 0), then for each bounded parameter a search over its range with K = 0 (-Infinity) and the
+ * top of the range (infinity) as candidates, alternating with LM until nothing improves.
+ * bounded: {q: [lo, hi]}. Returns {th, s, limits: {q: "zero"|"infinite"|null}}.
+ */
+function minimize(fn, starts, bounded) {
+  const bq = Object.keys(bounded).map(Number);
+  const clamp = (th) => th.map((v, q) => (bounded[q] && v !== -Infinity ? Math.min(bounded[q][1], Math.max(bounded[q][0], v)) : v));
+  const sse = (th) => { const v = fn(th).sse; return Number.isFinite(v) ? v : Infinity; };
+  const lm = (start) => {
+    let t = clamp(start), cur = sse(t), lam = 1e-3;
+    const idx = t.map((v, q) => (v === -Infinity ? -1 : q)).filter((q) => q >= 0);
+    if (!idx.length || !Number.isFinite(cur)) return { t, s: cur };
+    for (let it = 0; it < 200; it++) {
+      const r0 = fn(t).res;
+      const Jc = idx.map((q) => { const u = t.slice(); const h = 1e-6 * Math.max(1, Math.abs(t[q])); u[q] += h; const r1 = fn(u).res; return Array.from(r0, (v, i) => (r1[i] - v) / h); });
+      if (Jc.some((c) => c.some((v) => !Number.isFinite(v)))) break;
+      const k2 = idx.length;
+      const A = Array.from({ length: k2 }, (_, a) => Array.from({ length: k2 }, (_, b) => Jc[a].reduce((acc, v, i) => acc + v * Jc[b][i], 0)));
+      const g = Jc.map((c) => c.reduce((acc, v, i) => acc + v * r0[i], 0));
+      let improved = false;
+      for (let tries = 0; tries < 14; tries++) {
+        const M = A.map((row, a) => row.map((v, b) => v + (a === b ? lam * (A[a][a] || 1e-12) : 0)));
+        const d = solveSmall(M, g.map((v) => -v));
+        if (!d) { lam *= 10; continue; }
+        const u = t.slice(); idx.forEach((q, a) => { u[q] += d[a]; });
+        const uc = clamp(u), su = sse(uc);
+        if (su < cur) { const rel = (cur - su) / cur; t = uc; cur = su; lam = Math.max(lam / 3, 1e-12); improved = true; if (rel < 1e-13) return { t, s: cur }; break; }
+        lam *= 4;
+      }
+      if (!improved) break;
+    }
+    return { t, s: cur };
+  };
+  const golden = (f, a, b) => {
+    const gr = (Math.sqrt(5) - 1) / 2;
+    let c = b - gr * (b - a), d = a + gr * (b - a), fc = f(c), fd = f(d);
+    for (let it = 0; it < 100 && b - a > 1e-9; it++) {
+      if (fc < fd) { b = d; d = c; fd = fc; c = b - gr * (b - a); fc = f(c); } else { a = c; c = d; fc = fd; d = a + gr * (b - a); fd = f(d); }
+    }
+    return (a + b) / 2;
+  };
+  const line = (th, q, steps) => {
+    const [lo, hi] = bounded[q];
+    const f = (v) => { const t = th.slice(); t[q] = v; return sse(t); };
+    const h = (hi - lo) / steps, s = [];
+    for (let g = 0; g <= steps; g++) s.push(f(lo + h * g));
+    let best = { v: -Infinity, s: f(-Infinity) };
+    const offer = (v, sv) => { if (sv < best.s * (1 - 1e-12)) best = { v, s: sv }; };
+    for (let g = 1; g < steps; g++) if (s[g] <= s[g - 1] && s[g] <= s[g + 1]) { const v = golden(f, lo + h * (g - 1), lo + h * (g + 1)); offer(v, f(v)); }
+    if (Number.isFinite(th[q])) offer(th[q], f(th[q]));
+    offer(hi, s[steps]);
+    return best.v;
+  };
+  let best = null;
+  for (const st of starts) { const r = lm(st); if (!best || r.s < best.s) best = r; }
+  let th = best.t, cur = best.s;
+  for (let round = 0; round < 8 && bq.length; round++) {
+    for (const q of bq) { th = th.slice(); th[q] = line(th, q, 40); }
+    const r = lm(th);
+    const now = Math.min(r.s, sse(th));
+    if (r.s <= sse(th)) th = r.t;
+    if (cur - now <= 1e-12 * now) { cur = Math.min(cur, now); break; }
+    cur = now;
+  }
+  const limits = {};
+  for (const q of bq) limits[q] = th[q] === -Infinity ? "zero" : th[q] >= bounded[q][1] ? "infinite" : null;
+  return { th, s: sse(th), limits };
+}
+
+/**
+ * Fits one model to the concentration curve of the rate species: d[X]/dt = ±k Π[Y]^n (× [X]^d | ÷ (1 + Σ K[X]))
+ * (× active-catalyst terms), integrated by the trapezoid rule over the samples of each segment between additions,
+ * with k and each segment's starting value solved exactly for every set of orders, K's and kd's.
+ * sers: [{file, idx, seg, t, X, x, b}] per file; ctx: deactivation context over the samples (or null);
+ * starts: candidate parameter vectors [orders of kept terms, d, ln K..., ln kd...] (NaN = default).
+ * BIC = n ln(SSE/n) + p ln n with n concentration points and p = orders + K's + kd's + k + segment starts.
+ */
+export function fitCurveModel(sers, spec, model, starts = [], ctx = null) {
+  const nTerms = spec.terms.length, sign = spec.rate.sign;
+  const deact = model.deact || [];
+  const P = [];
+  let gOff = 0;
+  sers.forEach((s) => { s.seg.forEach((g, k) => P.push({ file: s.file, t: s.t[k], X: s.X[k], x: s.x[k], b: s.b[k], g: gOff + g })); gOff += s.seg.length ? Math.max(...s.seg) + 1 : 0; });
+  const gmap = new Map();
+  for (const q of P) { if (!gmap.has(q.g)) gmap.set(q.g, gmap.size); q.g = gmap.get(q.g); }
+  const nseg = gmap.size, n = P.length;
+  const base = { model: model.id, kind: model.kind, n, p: 0, orders: Array(nTerms).fill(NaN), se: Array(nTerms).fill(NaN), binding: [], deactivation: [], lnk: NaN, sse: NaN, bic: NaN, fitted: [], dropped: [], problem: null, curve: true, points: P };
+  if (!n) return { ...base, problem: "no usable samples" };
+  const floorLog = (col) => { const mx = Math.max(...col); const fl = mx > 0 ? mx * 1e-3 : 1e-300; return col.map((v) => Math.log(Math.max(v, fl))); };
+  const L = Array.from({ length: nTerms }, (_, j) => floorLog(P.map((q) => q.x[j])));
+  const keep = [];
+  L.forEach((col, j) => { if (isConstant(col)) base.dropped.push(j); else keep.push(j); });
+  const isPow = model.kind === "pow";
+  const B = model.bind.map((j) => P.map((q) => Math.max(q.b[j], 0)));
+  const lnB = isPow ? floorLog(B[0]) : null;
+  const mK = isPow ? 0 : B.length;
+  const nO = keep.length + (isPow ? 1 : 0);
+  const nth = nO + mK + deact.length;
+  const p = nth + 1 + nseg;
+  if (B.some((col) => isConstant(col))) return { ...base, p, problem: `${(model.names || []).join(", ")} does not change in these data` };
+  if (deact.length && (!ctx || deact.some((q) => !ctx.kdRange[q]))) return { ...base, p, problem: `${(model.dnames || []).join(", ")} is zero throughout` };
+  if (n <= p) return { ...base, p, problem: `${n} points for ${p} parameters` };
+  const catQ = ctx && ctx.catTerm >= 0 ? keep.indexOf(ctx.catTerm) : -1;
+  const bounded = {};
+  for (let q = 0; q < mK; q++) { const mx = Math.max(...B[q]), mn = Math.min(...B[q].filter((v) => v > 0)); bounded[nO + q] = [Math.log(1e-6 / mx), Math.log(1e3 / Math.max(mn, mx * 1e-9))]; }
+  deact.forEach((qd, r) => { bounded[nO + mK + r] = ctx.kdRange[qd]; });
+  const lnR = (th) => {
+    let la = null;
+    if (deact.length) { const kds = Array(ctx.names.length).fill(0); deact.forEach((qd, r) => { kds[qd] = Math.exp(th[nO + mK + r]); }); la = ctx.lnAct(kds); }
+    const out = new Float64Array(n);
+    for (let i = 0; i < n; i++) {
+      let v = 0;
+      keep.forEach((j, q) => { v += th[q] * (q === catQ && la ? la.act[i] : L[j][i]); });
+      if (isPow) v += th[keep.length] * lnB[i];
+      if (la && catQ < 0) v += la.surv[i];
+      if (mK) { let s1 = 1; for (let q = 0; q < mK; q++) s1 += Math.exp(th[nO + q]) * B[q][i]; v -= Math.log(s1); }
+      out[i] = v;
+    }
+    return out;
+  };
+  const integrate = (th) => {
+    const lr = lnR(th), G = new Float64Array(n);
+    let F = 0;
+    for (let i = 0; i < n; i++) {
+      if (i === 0 || P[i].g !== P[i - 1].g || P[i].file !== P[i - 1].file) F = 0;
+      else F += (Math.exp(lr[i]) + Math.exp(lr[i - 1])) / 2 * (P[i].t - P[i - 1].t);
+      G[i] = sign * F;
+    }
+    return G;
+  };
+  const solve = (G) => {
+    const sx = new Float64Array(nseg), sg = new Float64Array(nseg), cnt = new Float64Array(nseg);
+    for (let i = 0; i < n; i++) { sx[P[i].g] += P[i].X; sg[P[i].g] += G[i]; cnt[P[i].g]++; }
+    for (let g = 0; g < nseg; g++) { sx[g] /= cnt[g]; sg[g] /= cnt[g]; }
+    let sgx = 0, sgg = 0;
+    for (let i = 0; i < n; i++) { const dg = G[i] - sg[P[i].g]; sgx += dg * (P[i].X - sx[P[i].g]); sgg += dg * dg; }
+    const k = sgg > 0 ? sgx / sgg : 0;
+    const res = new Float64Array(n);
+    let sse = 0;
+    for (let i = 0; i < n; i++) { res[i] = P[i].X - sx[P[i].g] - k * (G[i] - sg[P[i].g]); sse += res[i] * res[i]; }
+    return { k, res, sse: Number.isFinite(sse) && sgg > 0 ? sse : Infinity, sx, sg };
+  };
+  const fn = (th) => solve(integrate(th));
+  // starting points: those given (from the rate fit and from nested models), then all orders 1
+  const def = Array(nth).fill(0).map((_, q) => (q < nO ? (isPow && q === keep.length ? 0 : 1) : (bounded[q][0] + bounded[q][1]) / 2));
+  const cand = [...starts.map((st) => def.map((v, q) => (st && st[q] !== undefined && !Number.isNaN(st[q]) ? st[q] : v))), def];
+  const opt = minimize(fn, cand, bounded);
+  const th = opt.th, fit = fn(th), G = integrate(th);
+  if (!Number.isFinite(fit.sse)) return { ...base, p, problem: "the fit did not converge" };
+  // covariance: SSE/(n-p) · pinv(JᵀJ) over the orders, K's and kd's not at a limit, k and the segment starts
+  const freeQ = Array.from({ length: nth }, (_, q) => q).filter((q) => !(q in opt.limits) || !opt.limits[q]);
+  const cols = freeQ.map((q) => {
+    const h = 1e-5 * Math.max(1, Math.abs(th[q])), up = th.slice(), dn = th.slice();
+    up[q] += h; dn[q] -= h;
+    const a = integrate(up), b = integrate(dn);
+    return Array.from(a, (v, i) => fit.k * (v - b[i]) / (2 * h));
+  });
+  const J = P.map((pt, i) => [...cols.map((c) => c[i]), G[i], ...Array.from({ length: nseg }, (_, g) => (pt.g === g ? 1 : 0))]);
+  const C = pinvJtJ(J);
+  const seAll = C.map((r, i) => Math.sqrt(Math.max(fit.sse / (n - p) * r[i], 0)));
+  const seOf = (q) => { const c = freeQ.indexOf(q); return c >= 0 ? seAll[c] : NaN; };
+  const orders = Array(nTerms).fill(NaN), se = Array(nTerms).fill(NaN);
+  keep.forEach((j, q) => { orders[j] = th[q]; se[j] = seOf(q); });
+  const binding = isPow ? [{ j: model.bind[0], kind: "d", value: th[keep.length], se: seOf(keep.length), limit: null }]
+    : model.bind.map((j, q) => { const lim = opt.limits[nO + q], K = Math.exp(th[nO + q]); return { j, kind: "K", value: lim === "zero" ? 0 : K, se: lim ? NaN : K * seOf(nO + q), limit: lim }; });
+  const inf = binding.find((b) => b.limit === "infinite");
+  if (inf) for (const b of binding) if (b !== inf && !b.limit) b.rel = { to: inf.j, value: b.value / inf.value, se: b.se / inf.value };
+  const deactivation = deact.map((qd, r) => { const q = nO + mK + r, lim = opt.limits[q], kd = Math.exp(th[q]); return { j: qd, kind: "kd", value: lim === "zero" ? 0 : kd, se: lim ? NaN : kd * seOf(q), limit: lim }; });
+  const fitted = P.map((pt, i) => fit.sx[pt.g] + fit.k * (G[i] - fit.sg[pt.g]));
+  const lr = lnR(th);
+  return {
+    ...base, p, orders, se, binding, deactivation, lnk: fit.k > 0 ? Math.log(fit.k) : NaN, sse: fit.sse, bic: bicOf(fit.sse, n, p), fitted,
+    rates: Array.from(lr, (v) => fit.k * Math.exp(v)), params: th,
+    problem: fit.k > 0 ? null : "the fitted rate has the wrong sign",
   };
 }
 
@@ -504,20 +861,48 @@ export function rateRatioOrders(table, events, spec) {
  */
 export function analyseDataSet(files, spec) {
   if (spec.inhibitor && !spec.binders) spec = { ...spec, binders: spec.inhibitor };
-  const intervals = files.map((f) => ({ file: f.name, rows: rateIntervals(f.table, f.events, spec) }));
-  const used = intervals.flatMap((x) => x.rows.filter((r) => r.used).map((r) => ({ ...r, file: x.file })));
+  const intervals = files.map((f) => { const rows = rateIntervals(f.table, f.events, spec); return { file: f.name, rows, thresholds: rows.thresholds }; });
+  const used = intervals.flatMap((x, fi) => x.rows.filter((r) => r.used).map((r) => ({ ...r, file: x.file, fi })));
   const models = orderModels(spec);
+  const ctx = deactContext(files, spec, used);
+  const lnOf = (b) => (!b ? -Infinity : b.limit === "zero" || !(b.value > 0) ? -Infinity : Math.log(b.value));
+  // starting ln K / ln kd of a model with several of them: the fits with one binder, and the deactivation fit
+  const initOf = (m, list) => [
+    ...m.bind.map((j) => { const f = list.find((x) => x.model === `sat:${spec.binders[j].species}`); return lnOf(f && f.binding[0]); }),
+    ...m.deact.map((q, r) => { const f = list.find((x) => x.model === "power+d"); return lnOf(f && f.deactivation[r]); }),
+  ];
   const fits = [];
-  for (const m of models) {
-    let init = null;
-    if (m.bind.length > 1) init = m.bind.map((j) => { const f = fits.find((x) => x.model === `sat:${spec.binders[j].species}`); const b = f && f.binding[0]; return b && Number.isFinite(b.value) && b.value > 0 ? Math.log(b.value) : -Infinity; });
-    fits.push(fitOrderModel(used, spec.terms.length, m, init));
-  }
-  const ok = fits.filter((f) => Number.isFinite(f.bic));
-  const min = ok.length ? Math.min(...ok.map((f) => f.bic)) : NaN;
-  for (const f of fits) f.delta = Number.isFinite(f.bic) ? f.bic - min : NaN;
+  for (const m of models) fits.push(fitOrderModel(used, spec.terms.length, m, m.bind.length + m.deact.length > 1 ? initOf(m, fits) : null, ctx));
+  const deltas = (list) => {
+    const ok = list.filter((f) => Number.isFinite(f.bic));
+    const min = ok.length ? Math.min(...ok.map((f) => f.bic)) : NaN;
+    for (const f of list) f.delta = Number.isFinite(f.bic) ? f.bic - min : NaN;
+  };
+  deltas(fits);
   const rateRatio = files.length === 1 && files[0].events.some((e) => e.added) ? rateRatioOrders(files[0].table, files[0].events, spec) : null;
-  return { intervals, used, models, fits, rateRatio };
+  if (spec.fitTo !== "curves") return { intervals, used, models, fits, rateRatio, mode: "rates" };
+  // fits to the concentration curves, started from the rate fits and from the models they contain
+  const sers = files.map((f) => ({ file: f.name, ...curveSeries(f.table, f.events, spec) }));
+  const items = sers.flatMap((s, fi) => s.idx.map((i) => ({ fi, idx: [i] })));
+  const cctx = deactContext(files, spec, items);
+  const nKeepStart = (f) => (f ? f.orders.filter((v, j) => !f.dropped.includes(j)) : []);
+  const cfits = [];
+  for (const m of models) {
+    const rf = fits.find((x) => x.model === m.id);
+    const fromRate = rf && Number.isFinite(rf.bic) ? [...nKeepStart(rf), ...(m.kind === "pow" ? [rf.binding[0].value] : []), ...m.bind.filter(() => m.kind === "sat").map((_, q) => lnOf(rf.binding[q])), ...m.deact.map((_, r) => lnOf(rf.deactivation[r]))] : null;
+    // nested: the same model without binders / deactivation, with those held at 0
+    const nested = cfits.filter((c) => Number.isFinite(c.sse) && c.kind !== "pow" && models.find((x) => x.id === c.model)).map((c) => {
+      const cm = models.find((x) => x.id === c.model);
+      if (!cm.bind.every((j) => m.bind.includes(j)) || !cm.deact.every((q) => m.deact.includes(q)) || (m.kind === "pow")) return null;
+      const ord = c.orders.filter((v, j) => !c.dropped.includes(j));
+      const ks = m.kind === "sat" ? m.bind.map((j) => { const b = c.binding.find((x) => x.j === j); return lnOf(b); }) : [];
+      const kd = m.deact.map((q) => { const d = c.deactivation.find((x) => x.j === q); return lnOf(d); });
+      return [...ord, ...ks, ...kd];
+    }).filter(Boolean);
+    cfits.push(fitCurveModel(sers, spec, m, [fromRate, ...nested].filter(Boolean), cctx));
+  }
+  deltas(cfits);
+  return { intervals, used, models, fits: cfits, rateFits: fits, rateRatio, mode: "curves", series: sers };
 }
 
 // ---------------------------------------------------------------- defaults

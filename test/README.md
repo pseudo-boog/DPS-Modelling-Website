@@ -3,7 +3,8 @@
 Run from the repository root with Node 18 or later:
 
     node test/test_engine.mjs      # model text, simulation, objective, statistics vs. the desktop app + COPASI
-    node test/test_orders.mjs      # Orders tab (rates, order fits, rate ratios) vs. a numpy/scipy analysis
+    node test/test_orders.mjs      # Orders tab (rates, order fits, rate ratios) vs. a numpy/scipy analysis; curve fits
+                                   # and catalyst deactivation on simulated runs
     node test/test_methods.mjs     # every COPASI method (compiled) next to real COPASI results
     node test/test_jsfallback.mjs  # the JavaScript copy of the optimizers gives the same results as the WebAssembly one
     node test/test_ga.mjs [runs gens pop seed]

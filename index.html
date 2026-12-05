@@ -176,8 +176,10 @@ tr.pick { cursor: pointer; }
 tr.pick:hover td { background: var(--surface-2); }
 tr.pick.best:hover td { background: var(--accent-soft); }
 tr.muted td { color: var(--muted); }
-table.roles td, table.roles th { padding: 4px 8px; vertical-align: middle; }
-.small-input { min-height: 28px; padding: 3px 6px; font-size: 12.5px; min-width: 100px; }
+table.roles td, table.roles th { padding: 4px 6px; vertical-align: middle; }
+table.roles th.cbh { text-align: center; line-height: 1.2; }
+table.roles td:nth-child(n+3) { text-align: center; }
+.small-input { min-height: 28px; padding: 3px 6px; font-size: 12.5px; min-width: 96px; }
 .cb { width: 16px; height: 16px; accent-color: var(--accent); }
 td.bindcell { white-space: normal; min-width: 150px; line-height: 1.5; }
 

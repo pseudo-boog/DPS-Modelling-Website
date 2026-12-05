@@ -200,5 +200,50 @@ for (const ref of refFits) {
   check("without the alias option a time column is still required (desktop rule)", threw);
 }
 
+// 8. fitting to the concentration curves, and catalyst deactivation: A + B -> P with R = k [A][B][cat], where
+// the catalyst is lost by d[cat]/dt = -kd [P][cat]; A is added again half way. The late loss of rate is hard to
+// see in rates between samples; the integrated rate law picks it up.
+{
+  const ms = (s) => ({ species: s, source: "measured" }), ch = (s) => ({ species: s, source: "charged" });
+  let seed = 7;
+  const noise = () => { seed = (seed * 16807) % 2147483647; return (seed / 2147483647 - 0.5) * 2; };
+  const sim = (kd, name, A0 = 0.1, B0 = 0.2) => {
+    const k = 2, cat0 = 0.005, dt = 0.05, tAdd = 600;
+    let A = A0, B = B0, P = 0, c = cat0;
+    const tt = [], cols = { A: [], B: [], P: [] };
+    for (let i = 0; i <= 60; i++) {
+      const t = i * 20;
+      tt.push(t); cols.A.push(A * (1 + 0.003 * noise())); cols.B.push(B * (1 + 0.003 * noise())); cols.P.push(P + 0.0003 * noise());
+      for (let s = 0; s < 400; s++) { const r = k * A * B * c; A -= r * dt; B -= r * dt; P += r * dt; c -= kd * P * c * dt; if (Math.abs(t + (s + 1) * dt - tAdd) < dt / 2) A += 0.1; }
+    }
+    const table = { columns: ["time", "A", "B", "P", "cat"], nrows: tt.length, data: { time: Float64Array.from(tt), A: Float64Array.from(cols.A), B: Float64Array.from(cols.B), P: Float64Array.from(cols.P), cat: Float64Array.from(tt.map((_, i) => (i ? NaN : cat0))) } };
+    const events = O.additionEvents([[{ species: "A", rct_volume_ml: 30, added_vol_ml: 0, mmol: 3, time_re_add: String(tAdd) }]]);
+    return { name, table, events };
+  };
+  const spec = { rate: { species: "P", sign: 1 }, terms: [ms("A"), ms("B"), ch("cat")], binders: [], deactivators: [ms("P")], minRate: "", minConc: "", minInhib: "", window: 2, fitTo: "curves" };
+  const ids = O.orderModels(spec).map((m) => m.id).join(", ");
+  check("deactivation models: power law, power law + deactivation", ids === "power, power+d", ids);
+  const kd = 0.5;
+  const res = O.analyseDataSet([sim(kd, "deact")], spec);
+  const pw = res.fits.find((x) => x.model === "power"), pd = res.fits.find((x) => x.model === "power+d");
+  check("curve fit: mode and one fitted value per measured point", res.mode === "curves" && pd.curve && pd.fitted.length === pd.points.length && pd.n === 61);
+  check("curve fit: deactivation is chosen over the power law", pd.delta === 0 && pw.delta > 10, `ΔBIC power ${pw.delta.toFixed(1)}`);
+  check("curve fit, one run: kd recovered", Math.abs(pd.deactivation[0].value / kd - 1) < 0.2, `kd ${pd.deactivation[0].value.toPrecision(3)} ± ${pd.deactivation[0].se.toPrecision(2)}`);
+  // in one run [A] and [B] move together, so their orders need runs with other starting amounts, pooled
+  const pool = O.analyseDataSet([sim(kd, "r1"), sim(kd, "r2", 0.15, 0.4), sim(kd, "r3", 0.2, 0.12)], spec);
+  const pp = pool.fits.find((x) => x.model === "power+d"), d = pp.deactivation[0];
+  check("curve fit, three runs pooled: orders and kd recovered", pp.delta === 0 && Math.abs(pp.orders[0] - 1) < 0.05 && Math.abs(pp.orders[1] - 1) < 0.05 && Math.abs(d.value / kd - 1) < 0.05,
+    `A ${pp.orders[0].toFixed(3)} B ${pp.orders[1].toFixed(3)} kd ${d.value.toPrecision(3)} ± ${d.se.toPrecision(2)}`);
+  check("curve fit: rates of the fitted model are given at each point", pd.rates && pd.rates.length === pd.n && pd.rates.every((v) => v > 0));
+  // without deactivation the extra parameter isn't worth it, and the nested fit is never worse
+  const res0 = O.analyseDataSet([sim(0, "none")], spec);
+  const pw0 = res0.fits.find((x) => x.model === "power"), pd0 = res0.fits.find((x) => x.model === "power+d");
+  check("curve fit, no deactivation: the power law is chosen", pw0.delta === 0, `ΔBIC +d ${pd0.delta.toFixed(2)}, kd ${pd0.deactivation[0].value.toPrecision(2)}`);
+  check("curve fit: power law + deactivation is never worse than the power law", pd0.sse <= pw0.sse * (1 + 1e-9) && pd.sse <= pw.sse * (1 + 1e-9));
+  // the same data fitted to rates still works (and reports rate mode)
+  const rr = O.analyseDataSet([sim(kd, "deact")], { ...spec, fitTo: "rates" });
+  check("rate fit with deactivation models runs", rr.mode === "rates" && rr.fits.every((f) => Number.isFinite(f.bic)), rr.fits.map((f) => `${f.model} Δ${f.delta.toFixed(1)}`).join(", "));
+}
+
 console.log(fails ? `\n${fails} FAILED` : "\nall passed");
 process.exit(fails ? 1 : 0);

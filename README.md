@@ -37,23 +37,37 @@ The Results tab ranks every fitted mechanism by the Bayesian information criteri
 - SSE always falls when a mechanism gains steps, so compare mechanisms with BIC (or the F-test), not SSE alone.
 
 ## Orders (rate-law regression)
-Every rate between samples that does not span an addition gives one equation ln R = ln k + Σ n_j ln[Y_j]
-(− ln(1 + Σ K_i [X_i])). A DPS run (each addition changes the concentrations independently) or several OFAT runs
-pooled together (one k) over-determine the orders, which are fitted by least squares with standard errors:
+The rate law R = k Π[Y]ⁿ (÷ (1 + Σ K_i [X_i])) is fitted to a DPS run (each addition changes the concentrations
+independently) or to several OFAT runs pooled together (one k), by least squares with standard errors, in one of two
+ways (**Fit to**):
+- **the curve** (default, integral method): the rate law is integrated between samples and fitted to the measured
+  concentration of the rate species, each stretch between additions from its own fitted starting value (k and the
+  starting values are solved exactly for every set of orders, K's and kd's). It uses every sample, so slow effects late
+  in a run (catalyst deactivation) still count. The plot shows the measured curve with the fitted one.
+- **rates** (differential method, the reference script's): every rate between samples that does not span an addition
+  gives one equation ln R = ln k + Σ n_j ln[Y_j] (− ln(1 + Σ K_i [X_i])).
+
+Settings and output:
 - **Rate law panel**: the species the rate is taken from (formed or consumed) and, for every species, whether it gets
   an order, whether it may **bind the catalyst** (product inhibition, a substrate that saturates the catalyst, an
-  additive), and whether its concentration is *measured* (mean of the samples) or *charged* (first-row value, e.g. the
-  catalyst loading, carried through every addition's dilution and added amount, the same arithmetic as the model's
-  events). Defaults: rate from the product, orders in the species present at the start and the catalyst (charged),
+  additive: fast and reversible), whether it may **deactivate the catalyst** (slow or irreversible binding,
+  decomposition: the active catalyst decays as d[cat]/dt = −kd[X][cat] and replaces the catalyst term, so the loss
+  grows with exposure), and whether its concentration is *measured* (mean of the samples) or *charged* (first-row
+  value, e.g. the catalyst loading, carried through every addition's dilution and added amount, the same arithmetic
+  as the model's events). Defaults: rate from the product, orders in the species present at the start and the catalyst (charged),
   the product may bind the catalyst.
 - **Models**: the power law k Π[Y]ⁿ; for each species that may bind the catalyst, × [X]ᵈ (if it has no order) and
   ÷ (1 + K[X]); with several, all together ÷ (1 + Σ K[X]) (a species can have an order and a K). If a species binds
   the catalyst reversibly, the free catalyst is the fraction 1/(1 + Σ K[X]) of the total. For fixed K's the model is
   linear, so the sum of squares is minimised over ln K only (one K: grid + golden section; several: Levenberg-Marquardt
   from several starts); K → 0 and K → ∞ are reported as limits (K → ∞: only ratios of K's are determined).
-  BIC = n ln(SSE/n) + p ln n compares the models within a data set; all models of a data set use the same rates.
-- **Samples per rate**: 2 = consecutive samples (finite differences); 3–7 = the slope of a straight line through that
-  many samples, for noisy data.
+  For each species that may deactivate the catalyst, the power law and each binder model are also fitted with
+  deactivation (one kd per species; kd → 0 means no sign of it). Every model is started from the fits of the models it
+  contains, so it fits at least as well as they do; the fits run in a Web Worker.
+  BIC = n ln(SSE/n) + p ln n compares the models within a data set; all models of a data set use the same points
+  (curve: the measured concentrations, p counting k and the starting values; rates: the rates).
+- **Samples per rate** (rates, rate table and rate ratios): 2 = consecutive samples (finite differences); 3–7 = the
+  slope of a straight line through that many samples, for noisy data.
 - **Thresholds**: rates and concentrations at or below them are left out. Empty = automatic, relative to each file
   (2% of the largest rate, 2% of each ordered species' largest value, 1% of each binder's), so they work in any units.
 - **Rate ratio** (DPS runs): the rate just before and just after each addition, ln(R₂/R₁) = Σ n ln(Y₂/Y₁),
