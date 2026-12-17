@@ -1771,7 +1771,9 @@ function useDesign(S) {
   return { ...state, run, stop: () => { cancelDesign(); setState((st) => ({ ...st, busy: false, progress: null })); } };
 }
 
-const evidenceOf = (d) => (Number.isFinite(d) ? E.bicEvidence(d) : "—");
+// A negative dBIC means the rival fits the truth's own data at least as well and wins on having
+// fewer constants, so there is nothing to resolve - never report that as "best".
+const evidenceOf = (d) => (!Number.isFinite(d) ? "—" : d <= 0 ? "not resolved: the rival fits as well" : E.bicEvidence(d));
 const dbicPill = (d) => (!Number.isFinite(d) ? "" : d >= 10 ? "good" : d >= 6 ? "" : "warn");
 
 function DesignMechPanel({ S, act }) {

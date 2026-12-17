@@ -623,12 +623,29 @@ export function fitMechanism(mech, resFn, nRes, opts = {}) {
   const r0 = new Float64Array(nRes);
   const before = resFn(x0, r0);
   let best = { sse: Number.isFinite(before) ? before : Infinity, x: x0, iters: 0, moved: false };
-  const nStarts = Math.max(1, opts.nStarts ?? 2);
-  for (let s = 0; s < nStarts; s++) {
-    const xs = new Float64Array(x0.length);
-    for (let i = 0; i < x0.length; i++) {
-      xs[i] = s === 0 ? x0[i] : Math.min(hi, Math.max(lo, x0[i] + (rand() * 2 - 1) * (opts.startSpread ?? 0.75)));
+  const starts = [x0];
+  // When the rival contains the mechanism being tested - an extra step that can be switched off -
+  // the mimic is found by putting the shared constants at the truth's values and the extra ones at
+  // their lower bound. Without that start the fit can sit at its own optimum and report a misfit
+  // the rival does not really have, which overstates how distinguishable the two are.
+  if (opts.truth && opts.truth.problem) {
+    const tv = Object.fromEntries(opts.truth.problem.fit.map((k) => [k, opts.truth.params[opts.truth.problem.paramNames.indexOf(k)]]));
+    const names = mech.problem.fit;
+    if (names.some((k) => !(k in tv))) {
+      const xs = new Float64Array(x0.length);
+      names.forEach((k, i) => {
+        xs[i] = k in tv && tv[k] > 0 ? Math.min(hi, Math.max(lo, Math.log10(tv[k]))) : lo;
+      });
+      starts.push(xs);
     }
+  }
+  const nStarts = Math.max(1, opts.nStarts ?? 2);
+  for (let s = starts.length; s < nStarts + 1; s++) {
+    const xs = new Float64Array(x0.length);
+    for (let i = 0; i < x0.length; i++) xs[i] = Math.min(hi, Math.max(lo, x0[i] + (rand() * 2 - 1) * (opts.startSpread ?? 0.75)));
+    starts.push(xs);
+  }
+  for (const xs of starts) {
     const res = lmFit(resFn, xs, nRes, { lo, hi, maxIter: opts.maxIter ?? 30, step: opts.step });
     if (Number.isFinite(res.sse) && res.sse < best.sse) best = { sse: res.sse, x: res.x, iters: res.iters, moved: true };
   }
@@ -661,7 +678,7 @@ export function verifySet(mechs, conds, sigma, opts = {}) {
     const fits = mechs.map((m) => {
       const { resFn, nRes, nDesign, nAnchor } = makeResidualFn(m, conds, pseudo, sigma, { ...opts, anchorObs });
       if (!nRes) return null;
-      const f = fitMechanism(m, resFn, nRes, opts);
+      const f = fitMechanism(m, resFn, nRes, { ...opts, truth: mechs[t] });
       return { ...f, nRes, nDesign, nAnchor, nk: m.nk, name: m.name };
     });
     const ref = fits[t];

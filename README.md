@@ -109,13 +109,14 @@ separation that would **survive the rival mechanisms refitting their own constan
   collapses once the rival refits is visible as such — that is the common case, and the reason a promising-looking plot
   can settle nothing.
 - **ΔBIC.** The leading sets are then checked properly: each mechanism in turn is taken as true, every rival is
-  refitted (Levenberg–Marquardt on log-constants, several starts) to the data that mechanism would produce **together
-  with the runs already done**, and the two are compared exactly as the Results tab would,
+  refitted (Levenberg–Marquardt on log-constants, several starts — including, where the rival has constants the truth
+  does not, a start with those at their lower bound, so a mechanism that contains another is seen to contain it) to the
+  data that mechanism would produce **together with the runs already done**, and the two are compared exactly as the Results tab would,
   ΔBIC = (SSE_rival − SSE_truth) + (k_rival − k_truth) ln N with SSE in noise units. Anchoring on the earlier runs
   matters: left free, almost any mechanism can be bent to match another at a single new condition. Both directions are
   reported, because they differ whenever one mechanism contains another — if the simpler one is true, the richer one
   reproduces its data and loses only the penalty for its extra constants, so ΔBIC there is (Δk) ln N and no experiment
-  will do better.
+  will do better. A ΔBIC at or below zero is reported as "not resolved: the rival fits as well", never as a win.
 - **Uncertain constants.** Constants are drawn from the region the data already collected cannot rule out
   (SSE ≤ SSE_min (1 + χ²_p/(n−p)), proposed from the linearised covariance in log space and kept only if they still
   fit), and the leaders are re-scored against every pairing of those draws. Ranking by the worst case picks conditions
