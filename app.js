@@ -1609,11 +1609,27 @@ const num = (v, dflt = NaN) => { const t = String(v ?? "").trim(); if (!t) retur
 const designMechs = (S) => sortedMechs(S).filter((m) => S.fits[m.name] && S.fits[m.name].rows.length && !S.design.mechOff.includes(m.name));
 const designFitted = (S) => sortedMechs(S).filter((m) => S.fits[m.name] && S.fits[m.name].rows.length);
 
-/** Species every selected mechanism has, so a pair can actually be compared on them. */
+/**
+ * Every species any selected mechanism has. These can all be charged into the reactor, whether or
+ * not the base experiment had a column for them and whether or not every mechanism knows about
+ * them: charging a species a mechanism does not contain is that mechanism's prediction that it is
+ * a spectator, which is often exactly the thing being tested (free ligand against a mechanism
+ * where ligand plays no part).
+ */
 function designSpecies(S, mechs) {
+  const seen = [];
+  for (const m of mechs) for (const sp of speciesOrder(m)) if (!seen.includes(sp)) seen.push(sp);
+  return seen;
+}
+/** Species every selected mechanism has, so the mechanisms can actually be compared on them. */
+function designCommon(S, mechs) {
   if (!mechs.length) return [];
   const lists = mechs.map((m) => speciesOrder(m));
   return lists[0].filter((s) => lists.every((l) => l.includes(s)));
+}
+/** Which of the selected mechanisms contain a species (entries carry their built problem). */
+function mechsWith(entries, sp) {
+  return entries.filter((m) => m.problem && m.problem.species.includes(sp)).map((m) => m.name);
 }
 
 /** Starting concentrations seeded from a run already done. */
@@ -1677,9 +1693,10 @@ function buildDesignSpec(S) {
     } catch (e) { bad.push(`${m.name}: ${e.message}`); }
   }
   const species = designSpecies(S, mechs);
+  const common = designCommon(S, mechs);
   const y0raw = designY0(S, species);
   const y0 = {}; for (const [s, v] of Object.entries(y0raw)) { const x = num(v); if (Number.isFinite(x)) y0[s] = x; }
-  const measure = designMeasure(S, species);
+  const measure = designMeasure(S, common);
   const vary = d.vary || {};
   const knobs = [];
   for (const s of species) {
@@ -1722,7 +1739,7 @@ function buildDesignSpec(S) {
     timePlacement: d.placement, rank: d.rank, anchor: d.anchor !== false,
     allowRepeat: d.allowRepeat !== false, seed: Math.round(num(d.seed, 1)) || 1,
   };
-  return { spec, mechs: problems, species, measure, knobs, bad, ready: !bad.length };
+  return { spec, mechs: problems, species, common, measure, knobs, bad, ready: !bad.length };
 }
 
 let designWorker = null, designJob = 0;
@@ -1812,8 +1829,9 @@ function DesignConditionPanel({ S, act, built }) {
       </div>
       <div class="tablewrap"><table class="roles">
         <thead><tr><th>Species</th><th>Start</th><th class="cbh">Vary</th><th>Low</th><th>High</th><th class="cbh">log</th></tr></thead>
-        <tbody>${species.map((s) => { const v = vary[s] || {}; return html`<tr key=${s}>
-          <td class="mono">${s}</td>
+        <tbody>${species.map((s) => { const v = vary[s] || {}; const only = mechsWith(built.mechs, s); return html`<tr key=${s}>
+          <td class="mono">${s}${only.length && only.length < built.mechs.length
+            ? html`<span class="hint" title=${`a spectator to the other mechanisms: ${built.mechs.filter((m) => !only.includes(m.name)).map((m) => m.name).join(", ")}`}> · ${only.join(", ")} only</span>` : ""}</td>
           <td><input class="input mono small-input" inputmode="decimal" value=${y0[s] ?? "0"} onInput=${(e) => setY0(s, e.target.value)} aria-label=${"Start " + s} /></td>
           <td><input type="checkbox" checked=${!!v.on} onChange=${() => setVary(s, { on: !v.on, lo: v.lo || y0[s], hi: v.hi || String(sig6(num(y0[s], 1) * 4 || 1)) })} aria-label=${"Vary " + s} /></td>
           <td><input class="input mono small-input" inputmode="decimal" disabled=${!v.on} value=${v.lo || ""} onInput=${(e) => setVary(s, { lo: e.target.value })} aria-label=${"Low " + s} /></td>
@@ -1868,7 +1886,7 @@ function DesignMeasurePanel({ S, act, built }) {
   return html`<section class="panel">
     <div class="panel-h"><h2>Measurement</h2><span class="hint">what you can follow, and how noisy it is</span></div>
     <div class="panel-b">
-      <div class="chips">${built.species.map((s) => html`<${Chip} key=${s} label=${s} on=${measure.includes(s)}
+      <div class="chips">${built.common.map((s) => html`<${Chip} key=${s} label=${s} on=${measure.includes(s)}
         onToggle=${() => act.setDesign({ measure: measure.includes(s) ? measure.filter((x) => x !== s) : [...measure, s] })} />`)}</div>
       <div class="row">
         <label class="field" style=${{ width: "120px" }}><span>Noise (%)</span>
@@ -1884,6 +1902,7 @@ function DesignMeasurePanel({ S, act, built }) {
       <label class="row" style=${{ gap: "6px" }}><input type="checkbox" checked=${d.measureMode === "best"} onChange=${() => act.setDesign({ measureMode: d.measureMode === "best" ? "fixed" : "best" })} />
         <span class="hint">let the run also try smaller sets of these species, to show which are worth following</span></label>
       <p class="hint">Noise is a percentage of the largest value each species reaches, so the separation below is in units of the measurement error.</p>
+      ${built.species.length > built.common.length && html`<p class="hint">Only species every selected mechanism has can be followed, since the others have nothing to predict for them. ${built.species.filter((s) => !built.common.includes(s)).join(", ")} can still be charged into the reactor on the Conditions panel.</p>`}
     </div>
   </section>`;
 }
