@@ -91,56 +91,34 @@ Settings and output:
 - With the product standing in for a by-product formed with it, product and by-product inhibition can't be told apart
   (an experiment with the by-product added can, via *charged*).
 
-## Design (the next experiment)
-Once two or more mechanisms are fitted and the data in hand cannot choose between them, the Design tab asks which
-experiment would. It takes the fitted constants, simulates every mechanism under candidate conditions, and reports the
-separation that would **survive the rival mechanisms refitting their own constants**.
+## Design (compare conditions)
+Simulates every fitted mechanism under starting conditions you type in, so you can see where their
+predictions part company. Plain batch runs: no re-additions, no search, no statistics.
 
-- **What it may vary**: starting concentrations (including catalyst loading), re-addition times, amounts and volumes,
-  how long the run goes on, how many time points and where they sit, and which species are followed. Type a range and
-  it is searched (Latin hypercube over the ranges); leave a single value and it is held fixed.
-- **Anything can be charged into the reactor**, whether or not the base experiments had a column for it and whether or
-  not every candidate mechanism knows about it. Charging a species a mechanism does not contain is that mechanism's
-  prediction that it is a spectator, which is often the whole experiment — adding free ligand against a mechanism in
-  which ligand plays no part. The Conditions panel lists every species of every selected mechanism and every column of
-  the loaded runs, marks which mechanisms have each, and has a box to name one that is in neither (a species in no
-  mechanism is marked as such, since charging it changes nothing until a mechanism uses it). Only species every
-  mechanism shares can be *followed*, since the others have nothing to predict for them.
-- **Separation.** For mechanisms a and b, Λ = Σ ((y_a − y_b)/σ)² over the measured species and sampling times: the
-  squared distance between their predicted curves, in units of the measurement noise. σ comes from the noise percentage,
-  taken as a percentage of the largest value each species reaches, so Λ is unit-free. Λ adds up over experiments.
-- **The rival gets to refit.** The raw distance badly overstates how distinguishable mechanisms are, because a rival
-  with adjustable constants bends towards the data. The screen therefore projects out the part of the gap the rival
-  could absorb, to first order in its own log-constants (the lack-of-fit non-centrality with the rival's constants as
-  nuisance parameters). The ranked table shows both, so a condition whose curves look far apart but whose separation
-  collapses once the rival refits is visible as such — that is the common case, and the reason a promising-looking plot
-  can settle nothing.
-- **ΔBIC.** The leading sets are then checked properly: each mechanism in turn is taken as true, every rival is
-  refitted (Levenberg–Marquardt on log-constants, several starts — including, where the rival has constants the truth
-  does not, a start with those at their lower bound, so a mechanism that contains another is seen to contain it) to the
-  data that mechanism would produce **together with the runs already done**, and the two are compared exactly as the Results tab would,
-  ΔBIC = (SSE_rival − SSE_truth) + (k_rival − k_truth) ln N with SSE in noise units. Anchoring on the earlier runs
-  matters: left free, almost any mechanism can be bent to match another at a single new condition. Both directions are
-  reported, because they differ whenever one mechanism contains another — if the simpler one is true, the richer one
-  reproduces its data and loses only the penalty for its extra constants, so ΔBIC there is (Δk) ln N and no experiment
-  will do better. A ΔBIC at or below zero is reported as "not resolved: the rival fits as well", never as a win.
-- **Uncertain constants.** Constants are drawn from the region the data already collected cannot rule out
-  (SSE ≤ SSE_min (1 + χ²_p/(n−p)), proposed from the linearised covariance in log space and kept only if they still
-  fit), and the leaders are re-scored against every pairing of those draws. Ranking by the worst case picks conditions
-  that work even if the fit is somewhat off.
-- **1 to 8 follow-ups.** Experiments are chosen to be complementary: each addition goes after the pairs the earlier ones
-  left together. Two constructions are run — best for the weakest pair overall, and best for whichever single pair is
-  weakest — each improved by swapping members against the pool, and the stronger kept. The table of set sizes shows what
-  a further experiment would buy, so you can stop when it stops buying anything.
-- **Sampling times** are placed where the mechanisms part rather than spread evenly, which for the same number of
-  samples can roughly double the separation. The per-species table shows what following each species would be worth,
-  including ones you may not be able to follow.
-- **Back to the bench, and back again**: each designed run can be added to the Data tab as a time course with its
-  sampling times, loading and re-additions already in place. Run it, fill in the measured columns, refit on the Model
-  tab, and come back to design the next one.
+- **Conditions** is a table, one row per run, one column per species. Add rows by hand, or paste a block of
+  Python-style dicts and each `{ … }` becomes a run:
+  `c_dict1 = {"E": 0.5, "A": 0.5, "cat": 0.005, "L": 0.0}`. Species the paste names that are not already columns are
+  added.
+- **Anything can be charged**: every species of every selected mechanism, every column of the loaded runs, and
+  anything you name in the "Charge another species" box. A species no selected mechanism uses is marked `*` (charging
+  it changes nothing until a reaction acts on it); one only some mechanisms have is marked `†` — to the rest it is a
+  spectator, which is usually the point of charging it (free ligand against a mechanism in which ligand plays no part).
+- **Time course**: how long to run, how many samples, and whether they are spread evenly or placed where the
+  mechanisms differ most (greedy over a dense grid, no extra simulation). Pick which species to plot.
+- **Predictions**: one chart per run with the mechanisms overlaid (line style = mechanism, colour = species), or one
+  chart per species with the runs overlaid. Circles mark the sampling times.
+- **At the end of the run** tabulates each mechanism's final value per run and species, with the spread between them.
+  Download the predictions as CSV, or add the runs to the Data tab as blank time courses carrying the loading and
+  sampling times, ready to fill in after the experiment.
 
-The search runs in a Web Worker (`design-worker.js`, falling back to the page). The maths is in `design.js` and uses no
-DOM.
+Everything recomputes as you type; `design.js` holds the maths and uses no DOM.
+
+### discriminate.js — not wired into the page
+The mechanism-discrimination maths built earlier lives in `discriminate.js` and nothing imports it, so it costs the
+page nothing. It scores how far two mechanisms sit apart once the rival is allowed to refit its own constants
+(a raw curve distance badly overstates separation), draws constants from the region the collected data cannot rule
+out, builds complementary sets of experiments, and reports an expected ΔBIC against the runs already done.
+`node test/test_design.mjs` still covers it, with reference values from `test/make_design_ref.py`.
 
 ## Sessions
 *Save session* writes a zip with the desktop app's `output/<date>` layout (`time_courses/`, `models/`, `results/`);

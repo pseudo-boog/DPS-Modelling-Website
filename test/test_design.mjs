@@ -2,7 +2,7 @@
 // Data tab. Reference numbers marked "scipy" were reproduced by an independent numpy/scipy
 // implementation (test/make_design_ref.py).
 import * as E from "../engine.js";
-import * as D from "../design.js";
+import * as D from "../discriminate.js";
 import { EXAMPLE } from "../example.js";
 
 let fails = 0;
