@@ -20,6 +20,8 @@ then compare the mechanisms. Everything runs in your browser; your files are nev
   selection by BIC across all fitted mechanisms, per-file statistics (SSE, R², adjusted R², χ², reduced χ²) and
   F-tests against the mechanism named `base`.
 - **Orders**: reaction orders straight from the rates, with no mechanism (below). Uses the same files and re-additions.
+- **Design**: which experiment to run next in order to tell the fitted mechanisms apart (below). Starts from their
+  fitted constants, proposes conditions, and says what each would settle.
 
 Runs with re-additions (DPS) and without (OFAT) both work everywhere: a file without additions is simulated without
 events, and the Orders tab pools such runs. A `Time`, `Time (min)`, ... column is taken as the time column.
@@ -89,6 +91,49 @@ Settings and output:
 - With the product standing in for a by-product formed with it, product and by-product inhibition can't be told apart
   (an experiment with the by-product added can, via *charged*).
 
+## Design (the next experiment)
+Once two or more mechanisms are fitted and the data in hand cannot choose between them, the Design tab asks which
+experiment would. It takes the fitted constants, simulates every mechanism under candidate conditions, and reports the
+separation that would **survive the rival mechanisms refitting their own constants**.
+
+- **What it may vary**: starting concentrations (including catalyst loading), re-addition times, amounts and volumes,
+  how long the run goes on, how many time points and where they sit, and which species are followed. Type a range and
+  it is searched (Latin hypercube over the ranges); leave a single value and it is held fixed.
+- **Separation.** For mechanisms a and b, Λ = Σ ((y_a − y_b)/σ)² over the measured species and sampling times: the
+  squared distance between their predicted curves, in units of the measurement noise. σ comes from the noise percentage,
+  taken as a percentage of the largest value each species reaches, so Λ is unit-free. Λ adds up over experiments.
+- **The rival gets to refit.** The raw distance badly overstates how distinguishable mechanisms are, because a rival
+  with adjustable constants bends towards the data. The screen therefore projects out the part of the gap the rival
+  could absorb, to first order in its own log-constants (the lack-of-fit non-centrality with the rival's constants as
+  nuisance parameters). The ranked table shows both, so a condition whose curves look far apart but whose separation
+  collapses once the rival refits is visible as such — that is the common case, and the reason a promising-looking plot
+  can settle nothing.
+- **ΔBIC.** The leading sets are then checked properly: each mechanism in turn is taken as true, every rival is
+  refitted (Levenberg–Marquardt on log-constants, several starts) to the data that mechanism would produce **together
+  with the runs already done**, and the two are compared exactly as the Results tab would,
+  ΔBIC = (SSE_rival − SSE_truth) + (k_rival − k_truth) ln N with SSE in noise units. Anchoring on the earlier runs
+  matters: left free, almost any mechanism can be bent to match another at a single new condition. Both directions are
+  reported, because they differ whenever one mechanism contains another — if the simpler one is true, the richer one
+  reproduces its data and loses only the penalty for its extra constants, so ΔBIC there is (Δk) ln N and no experiment
+  will do better.
+- **Uncertain constants.** Constants are drawn from the region the data already collected cannot rule out
+  (SSE ≤ SSE_min (1 + χ²_p/(n−p)), proposed from the linearised covariance in log space and kept only if they still
+  fit), and the leaders are re-scored against every pairing of those draws. Ranking by the worst case picks conditions
+  that work even if the fit is somewhat off.
+- **1 to 8 follow-ups.** Experiments are chosen to be complementary: each addition goes after the pairs the earlier ones
+  left together. Two constructions are run — best for the weakest pair overall, and best for whichever single pair is
+  weakest — each improved by swapping members against the pool, and the stronger kept. The table of set sizes shows what
+  a further experiment would buy, so you can stop when it stops buying anything.
+- **Sampling times** are placed where the mechanisms part rather than spread evenly, which for the same number of
+  samples can roughly double the separation. The per-species table shows what following each species would be worth,
+  including ones you may not be able to follow.
+- **Back to the bench, and back again**: each designed run can be added to the Data tab as a time course with its
+  sampling times, loading and re-additions already in place. Run it, fill in the measured columns, refit on the Model
+  tab, and come back to design the next one.
+
+The search runs in a Web Worker (`design-worker.js`, falling back to the page). The maths is in `design.js` and uses no
+DOM.
+
 ## Sessions
 *Save session* writes a zip with the desktop app's `output/<date>` layout (`time_courses/`, `models/`, `results/`);
 *Open session* reads it back, or a zipped desktop `output/<date>` folder.
@@ -103,6 +148,7 @@ Settings and output:
   the model always includes the current re-additions, the manual re-addition form works, F-tests show p values,
   and model selection uses BIC over all training data instead of the per-file AIC.
 - Not included: ChemDraw (`.cdxml`) reaction import.
+- The Orders and Design tabs have no desktop counterpart.
 
 ## Checks
 `node test/test_engine.mjs` compares against reference output of the real desktop app and COPASI in `test/ref/`
@@ -111,6 +157,17 @@ rates, fits, standard errors, BIC and rate ratios against a numpy/scipy analysis
 (`test/make_orders_ref.py`, `test/ref/orders/`), and that two catalyst-binding species are recovered from simulated data. `node test/test_methods.mjs` runs every optimizer
 next to real COPASI's results; `copasi-wasm/xcheck.py` shows that, driven by COPASI's own objective, the compiled
 optimizers reproduce python-copasi 4.48 runs to 10 digits.
+
+`node test/test_design.mjs` checks the Design tab: the dilution arithmetic of a designed re-addition, the projection
+and eigen-decomposition against reference values, that a mechanism containing another gets ΔBIC equal to the penalty
+for its extra constants while the reverse direction stays large, that drawn constants still fit the collected data,
+that placed sampling times beat even spacing, that a set of experiments comes out complementary rather than three
+copies of the best single one, and that a designed run simulates identically once it has been added back to the Data
+tab. The reference values come from an independent numpy/scipy implementation,
+`node test/make_design_ref.mjs > /tmp/js_out.json && python3 test/make_design_ref.py /tmp/js_out.json`: the simulation
+with its re-addition matches scipy's LSODA to 1.8e-9 relative, the eigenvalues match numpy `eigh` to 2.7e-15, the
+projection is identical to numpy `lstsq`, and the refit finds the same optimum as scipy `least_squares` over six
+starts.
 
 ## Hosting your own copy
 It is a static site: serve this folder from any web server (GitHub Pages here), or locally with

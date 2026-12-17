@@ -1,6 +1,7 @@
 // RE-ADD Modeler (web) - user interface. Mirrors the desktop GUI's Data, Model and Results tabs.
 import * as E from "./engine.js";
 import * as O from "./orders.js";
+import * as D from "./design.js";
 import { EXAMPLE } from "./example.js";
 import { METHODS, PARAMS, paramDefault, evaluationsPerRun, methodById, loadCopasiModule } from "./copasi.js";
 import { runJob } from "./runner.js";
@@ -59,7 +60,7 @@ const DEFAULT_SETTINGS = {
 const methodOf = (st) => methodById(st.method) || methodById("genetic_algorithm");
 /** The value (as typed) of COPASI option `name` of the selected method. */
 const optionText = (st, method, name) => { const v = st.mp && st.mp[method.id] && st.mp[method.id][name]; return v !== undefined ? v : String(paramDefault(method, name)); };
-const TABS = ["data", "model", "results", "orders"];
+const TABS = ["data", "model", "results", "orders", "design"];
 const DEFAULT_REACTIONS = ["A + cat -> cat1", "cat1 + B -> cat2", "cat2 -> P + cat"];
 /** Orders tab settings; null / {} mean "the default for the loaded files". */
 const DEFAULT_ORDERS = { rate: null, roles: {}, selfDecay: false, each: null, pool: null, ...O.ORDER_DEFAULTS, sel: null, view: "" };
@@ -75,7 +76,7 @@ function newSession() {
     settings: { ...DEFAULT_SETTINGS }, toMatch: null, trainOff: [],
     editor: { name: "base", rows: emptyRows() },
     results: { model: null, file: null, errorPct: "2", sigma: "0.1", bicSigma: "", plotOff: [], statOff: [] },
-    plotOff: [], example: false, stamp: timeStamp(), orders: { ...DEFAULT_ORDERS },
+    plotOff: [], example: false, stamp: timeStamp(), orders: { ...DEFAULT_ORDERS }, design: { ...DESIGN_DEFAULTS },
   };
 }
 
@@ -164,7 +165,7 @@ function serialize(S) {
     v: 1, example: S.example, stamp: S.stamp, selectedFile: S.selectedFile,
     files: S.files.map((f) => ({ id: f.id, name: f.name, csv: E.toCsv(f.table), deleted: f.deleted })),
     additions: S.additions, mechanisms: S.mechanisms, fits: S.fits, settings: S.settings, toMatch: S.toMatch, trainOff: S.trainOff,
-    editor: S.editor, results: S.results, plotOff: S.plotOff, orders: S.orders,
+    editor: S.editor, results: S.results, plotOff: S.plotOff, orders: S.orders, design: S.design,
   }, 0);
 }
 function deserialize(text) {
@@ -187,6 +188,7 @@ function deserialize(text) {
   S.toMatch = o.toMatch ? plain(o.toMatch) : null;
   S.trainOff = plain(o.trainOff || []);
   S.editor = plain(o.editor || S.editor);
+  S.design = { ...DESIGN_DEFAULTS, ...plain(o.design || {}) };
   S.results = { ...S.results, ...plain(o.results || {}) };
   S.results.errorPct = String(S.results.errorPct); S.results.sigma = String(S.results.sigma); S.results.bicSigma = String(S.results.bicSigma ?? "");
   S.plotOff = plain(o.plotOff || []);
@@ -1590,6 +1592,541 @@ function OrdersTab({ S, act, tick, OR }) {
   </div>`;
 }
 
+// ---------------------------------------------------------------- Design tab (follow-up experiments)
+
+const DESIGN_DEFAULTS = {
+  mechOff: [], baseFile: null, y0: null, volumeMl: "10",
+  vary: null, tEndLo: "", tEndHi: "", adds: [],
+  measure: null, measureMode: "best",
+  noisePct: "2", nPoints: "12", placement: "optimized",
+  nExp: 3, allowRepeat: true,
+  nCandidates: "150", nDraws: "12", nRobust: "24", nVerify: "2",
+  rank: "robust", anchor: true, seed: "1", sel: 0, setSize: null, showAll: false,
+};
+
+const num = (v, dflt = NaN) => { const t = String(v ?? "").trim(); if (!t) return dflt; const x = Number(t); return Number.isFinite(x) ? x : dflt; };
+/** The mechanisms a design run can tell apart: fitted, and not switched off. */
+const designMechs = (S) => sortedMechs(S).filter((m) => S.fits[m.name] && S.fits[m.name].rows.length && !S.design.mechOff.includes(m.name));
+const designFitted = (S) => sortedMechs(S).filter((m) => S.fits[m.name] && S.fits[m.name].rows.length);
+
+/** Species every selected mechanism has, so a pair can actually be compared on them. */
+function designSpecies(S, mechs) {
+  if (!mechs.length) return [];
+  const lists = mechs.map((m) => speciesOrder(m));
+  return lists[0].filter((s) => lists.every((l) => l.includes(s)));
+}
+
+/** Starting concentrations seeded from a run already done. */
+function designY0(S, species) {
+  const d = S.design;
+  if (d.y0) return d.y0;
+  const file = S.files.find((f) => f.id === d.baseFile) || sortedFiles(S)[0];
+  const out = {};
+  for (const s of species) {
+    const col = file && file.table.columns.includes(s) ? file.table.data[s][0] : undefined;
+    out[s] = col === undefined || Number.isNaN(col) ? "0" : String(sig6(col));
+  }
+  return out;
+}
+
+/** The seed run: where the loading, volume and run length come from unless typed over. */
+function designSeedFile(S) {
+  return S.files.find((f) => f.id === S.design.baseFile) || sortedFiles(S)[0] || null;
+}
+/** How long the designed run may go on: what was typed, else as long as the seed run. */
+function designTEnd(S) {
+  const f = designSeedFile(S);
+  const last = f && f.table.nrows ? f.table.data.time[f.table.nrows - 1] : NaN;
+  return Number.isFinite(last) && last > 0 ? sig6(last) : 600;
+}
+/** Reactor volume: what was typed, else the volume the seed run's re-additions were made into. */
+function designVolume(S) {
+  const f = designSeedFile(S);
+  const a = f && S.additions.find((x) => x.fileId === f.id);
+  const first = a && a.events && a.events[0] && (Array.isArray(a.events[0]) ? a.events[0][0] : a.events[0]);
+  const v = first ? Number(String(first.rct_volume_ml)) : NaN;
+  return Number.isFinite(v) && v > 0 ? sig6(v) : 10;
+}
+
+/** Which species the run may propose measuring. */
+function designMeasure(S, species) {
+  const d = S.design;
+  if (d.measure) return d.measure.filter((s) => species.includes(s));
+  const want = toMatchOf(S).filter((s) => species.includes(s));
+  return want.length ? want : species.slice(0, 1);
+}
+
+/** Up to a handful of measurement sets for the run to choose between. */
+function measureChoices(S, measure) {
+  if (S.design.measureMode === "fixed" || measure.length < 2) return [measure];
+  const out = [measure, ...measure.map((s) => [s])];
+  if (measure.length > 2) for (let i = 0; i < measure.length; i++) out.push(measure.filter((_, j) => j !== i));
+  return out.slice(0, 10);
+}
+
+/** Everything the worker needs, plus whatever stops the run from being meaningful. */
+function buildDesignSpec(S) {
+  const d = S.design;
+  const mechs = designMechs(S);
+  const problems = [], bad = [];
+  const files = trainingFiles(S), reAdds = reAddsOf(S), toMatch = toMatchOf(S);
+  for (const m of mechs) {
+    try {
+      const prob = E.buildProblem(m, files, reAdds, toMatch);
+      problems.push({ name: m.name, problem: prob, params: bestParams(prob, S.fits[m.name]), nk: m.k_to_fit.length, train: prob });
+    } catch (e) { bad.push(`${m.name}: ${e.message}`); }
+  }
+  const species = designSpecies(S, mechs);
+  const y0raw = designY0(S, species);
+  const y0 = {}; for (const [s, v] of Object.entries(y0raw)) { const x = num(v); if (Number.isFinite(x)) y0[s] = x; }
+  const measure = designMeasure(S, species);
+  const vary = d.vary || {};
+  const knobs = [];
+  for (const s of species) {
+    const v = vary[s];
+    if (!v || !v.on) continue;
+    const lo = num(v.lo), hi = num(v.hi);
+    if (!(lo >= 0) || !(hi > lo)) { bad.push(`${s}: give a range with the high value above the low one`); continue; }
+    knobs.push({ kind: "conc", species: s, lo, hi, log: v.log !== false && lo > 0 });
+  }
+  const tLo = num(d.tEndLo, designTEnd(S)), tHi = num(d.tEndHi);
+  const tEnd = Number.isFinite(tHi) && tHi > tLo ? tHi : tLo;
+  if (Number.isFinite(tHi) && tHi > tLo) knobs.push({ kind: "tEnd", lo: tLo, hi: tHi });
+  if (!Number.isFinite(tEnd) || tEnd <= 0) bad.push("set how long the run may go on (the end of the time course)");
+  const adds = [];
+  (d.adds || []).forEach((a, i) => {
+    const aLo = num(a.tLo), aHi = num(a.tHi, aLo);
+    if (!(aLo > 0)) { bad.push(`addition ${i + 1}: give the time it happens`); return; }
+    const sp = (a.species || []).filter((x) => x.name && Number.isFinite(num(x.lo)));
+    if (!sp.length) { bad.push(`addition ${i + 1}: give a species and how much of it`); return; }
+    adds.push({ t: aLo, volMl: num(a.volMl, 0), species: sp.map((x) => ({ name: x.name, mmol: num(x.lo) })) });
+    const k = adds.length - 1;
+    if (Number.isFinite(aHi) && aHi > aLo) knobs.push({ kind: "addTime", add: k, lo: aLo, hi: aHi });
+    sp.forEach((x) => { const hi = num(x.hi); if (Number.isFinite(hi) && hi > num(x.lo)) knobs.push({ kind: "addAmount", add: k, species: x.name, lo: num(x.lo), hi, log: num(x.lo) > 0 }); });
+  });
+  if (problems.length < 2) bad.unshift("two fitted mechanisms are needed - fit at least two on the Model tab, and leave two switched on here");
+  if (!measure.length) bad.push("choose at least one species that can be measured");
+  const template = { y0, volumeMl: num(d.volumeMl, designVolume(S)), adds, tEnd, measured: measure };
+  const spec = {
+    mechs: problems.map((p) => ({ name: p.name, problem: p.problem, params: p.params, nk: p.nk, train: d.anchor ? p.train : null })),
+    trainProblems: problems.map((p) => p.train),
+    template, knobs, manual: (d.manual || []).map((c) => ({ ...c, measured: c.measured || measure })),
+    measured: measure, measureChoices: measureChoices(S, measure),
+    noise: { rel: Math.max(0, num(d.noisePct, 2)) / 100 },
+    nCandidates: Math.max(1, Math.round(num(d.nCandidates, 150))),
+    nRobust: Math.max(1, Math.round(num(d.nRobust, 24))),
+    nVerify: Math.max(0, Math.round(num(d.nVerify, 2))),
+    nDraws: Math.max(0, Math.round(num(d.nDraws, 12))),
+    maxExperiments: Math.min(8, Math.max(1, d.nExp || 3)),
+    nPoints: Math.max(2, Math.round(num(d.nPoints, 12))),
+    timePlacement: d.placement, rank: d.rank, anchor: d.anchor !== false,
+    allowRepeat: d.allowRepeat !== false, seed: Math.round(num(d.seed, 1)) || 1,
+  };
+  return { spec, mechs: problems, species, measure, knobs, bad, ready: !bad.length };
+}
+
+let designWorker = null, designJob = 0;
+const designWaiting = new Map();
+function designInWorker(spec, onProgress) {
+  if (designWorker === null) {
+    try {
+      designWorker = new Worker(new URL("./design-worker.js", import.meta.url), { type: "module" });
+      designWorker.onmessage = (e) => {
+        const cb = designWaiting.get(e.data.id);
+        if (!cb) return;
+        if (e.data.progress) { cb.onProgress(e.data.progress); return; }
+        designWaiting.delete(e.data.id);
+        if (e.data.error) cb.reject(new Error(e.data.error)); else cb.resolve(e.data.result);
+      };
+      designWorker.onerror = (e) => { for (const cb of designWaiting.values()) cb.reject(e); designWaiting.clear(); designWorker = false; };
+    } catch { designWorker = false; }
+  }
+  if (!designWorker) return Promise.reject(new Error("no worker"));
+  const id = ++designJob;
+  return new Promise((resolve, reject) => { designWaiting.set(id, { resolve, reject, onProgress }); designWorker.postMessage({ id, spec }); });
+}
+function cancelDesign() {
+  if (!designWorker || !designWaiting.size) return;
+  designWorker.terminate(); designWorker = null; designWaiting.clear();
+}
+
+/** The design run: started by hand, since it is far too slow to follow every keystroke. */
+function useDesign(S) {
+  const [state, setState] = useState({ res: null, busy: false, error: null, progress: null, at: 0 });
+  const run = useCallback(() => {
+    const built = buildDesignSpec(S);
+    if (!built.ready) { setState((st) => ({ ...st, error: built.bad[0] })); return; }
+    setState({ res: null, busy: true, error: null, progress: { phase: "screen", done: 0, total: built.spec.nCandidates }, at: Date.now() });
+    const t0 = performance.now();
+    const onProgress = (p) => setState((st) => (st.busy ? { ...st, progress: p } : st));
+    const done = (res) => setState({ res: { ...res, ms: Math.round(performance.now() - t0) }, busy: false, error: null, progress: null, at: Date.now() });
+    const fail = (e) => setState({ res: null, busy: false, error: e.message || String(e), progress: null, at: Date.now() });
+    designInWorker(built.spec, onProgress).then(done).catch((e) => {
+      if (e && e.message === "no worker") {
+        // no worker in this browser: run on the page, after it has had a chance to draw
+        setTimeout(() => { try { done(D.runDesign(built.spec, onProgress)); } catch (err) { fail(err); } }, 30);
+      } else fail(e);
+    });
+  }, [S]);
+  return { ...state, run, stop: () => { cancelDesign(); setState((st) => ({ ...st, busy: false, progress: null })); } };
+}
+
+const evidenceOf = (d) => (Number.isFinite(d) ? E.bicEvidence(d) : "—");
+const dbicPill = (d) => (!Number.isFinite(d) ? "" : d >= 10 ? "good" : d >= 6 ? "" : "warn");
+
+function DesignMechPanel({ S, act }) {
+  const d = S.design;
+  const fitted = designFitted(S);
+  const on = designMechs(S);
+  return html`<section class="panel">
+    <div class="panel-h"><h2>Mechanisms to tell apart</h2><span class="hint">${plural(on.length, "mechanism")} on</span></div>
+    <div class="panel-b">
+      ${fitted.length < 2
+        ? html`<p class="hint">Fit at least two mechanisms on the Model tab first - this tab works from their fitted constants.</p>`
+        : html`<div class="chips">${fitted.map((m) => html`<${Chip} key=${m.name} label=${m.name} on=${!d.mechOff.includes(m.name)}
+            onToggle=${() => act.setDesign({ mechOff: d.mechOff.includes(m.name) ? d.mechOff.filter((x) => x !== m.name) : [...d.mechOff, m.name] })} />`)}</div>`}
+      ${on.length > 2 && html`<p class="hint">Every pair has to be separated, so the run reports the weakest pair.</p>`}
+    </div>
+  </section>`;
+}
+
+function DesignConditionPanel({ S, act, built }) {
+  const d = S.design;
+  const species = built.species;
+  const y0 = designY0(S, species);
+  const vary = d.vary || {};
+  const setY0 = (s, v) => act.setDesign({ y0: { ...y0, [s]: v } });
+  const setVary = (s, patch) => act.setDesign({ vary: { ...vary, [s]: { on: false, lo: "", hi: "", log: true, ...vary[s], ...patch } } });
+  return html`<section class="panel">
+    <div class="panel-h"><h2>Conditions</h2><span class="hint">what the next run starts from, and what may be varied</span></div>
+    <div class="panel-b">
+      <div class="row">
+        <label class="field" style=${{ flex: "1 1 180px" }}><span>Seed the loading from</span>
+          <select class="input" value=${d.baseFile || (sortedFiles(S)[0] || {}).id || ""} onChange=${(e) => act.setDesign({ baseFile: e.target.value, y0: null })}>
+            ${sortedFiles(S).map((f) => html`<option key=${f.id} value=${f.id}>${f.name}</option>`)}
+          </select></label>
+        <label class="field" style=${{ width: "110px" }}><span>Volume (mL)</span>
+          <input class="input mono" inputmode="decimal" placeholder=${String(designVolume(S))} value=${d.volumeMl} onInput=${(e) => act.setDesign({ volumeMl: e.target.value })} /></label>
+      </div>
+      <div class="tablewrap"><table class="roles">
+        <thead><tr><th>Species</th><th>Start</th><th class="cbh">Vary</th><th>Low</th><th>High</th><th class="cbh">log</th></tr></thead>
+        <tbody>${species.map((s) => { const v = vary[s] || {}; return html`<tr key=${s}>
+          <td class="mono">${s}</td>
+          <td><input class="input mono small-input" inputmode="decimal" value=${y0[s] ?? "0"} onInput=${(e) => setY0(s, e.target.value)} aria-label=${"Start " + s} /></td>
+          <td><input type="checkbox" checked=${!!v.on} onChange=${() => setVary(s, { on: !v.on, lo: v.lo || y0[s], hi: v.hi || String(sig6(num(y0[s], 1) * 4 || 1)) })} aria-label=${"Vary " + s} /></td>
+          <td><input class="input mono small-input" inputmode="decimal" disabled=${!v.on} value=${v.lo || ""} onInput=${(e) => setVary(s, { lo: e.target.value })} aria-label=${"Low " + s} /></td>
+          <td><input class="input mono small-input" inputmode="decimal" disabled=${!v.on} value=${v.hi || ""} onInput=${(e) => setVary(s, { hi: e.target.value })} aria-label=${"High " + s} /></td>
+          <td><input type="checkbox" disabled=${!v.on} checked=${v.log !== false} onChange=${() => setVary(s, { log: v.log === false })} aria-label=${"Log " + s} /></td>
+        </tr>`; })}</tbody>
+      </table></div>
+      <div class="row">
+        <label class="field" style=${{ width: "120px" }}><span>Run until</span>
+          <input class="input mono" inputmode="decimal" placeholder=${String(designTEnd(S))} value=${d.tEndLo} onInput=${(e) => act.setDesign({ tEndLo: e.target.value })} aria-label="Shortest run" /></label>
+        <label class="field" style=${{ width: "120px" }}><span>…or up to</span>
+          <input class="input mono" inputmode="decimal" placeholder="same" value=${d.tEndHi} onInput=${(e) => act.setDesign({ tEndHi: e.target.value })} aria-label="Longest run" /></label>
+        <span class="hint" style=${{ flex: "1 1 120px" }}>in the time units of your data; leave the second box empty for a fixed length</span>
+      </div>
+    </div>
+  </section>`;
+}
+
+function DesignAddsPanel({ S, act, built }) {
+  const d = S.design;
+  const adds = d.adds || [];
+  const species = built.species;
+  const set = (i, patch) => act.setDesign({ adds: adds.map((a, j) => (j === i ? { ...a, ...patch } : a)) });
+  const setSp = (i, k, patch) => set(i, { species: adds[i].species.map((x, j) => (j === k ? { ...x, ...patch } : x)) });
+  return html`<section class="panel">
+    <div class="panel-h"><h2>Re-additions</h2><span class="hint">optional; a range of times or amounts is searched</span></div>
+    <div class="panel-b">
+      ${!adds.length && html`<p class="hint">Adding a species part-way changes its concentration without changing how far the reaction has gone, which is often what separates two mechanisms. Add one to let the run place it.</p>`}
+      ${adds.map((a, i) => html`<div key=${i} class="row" style=${{ alignItems: "flex-end", borderTop: i ? "1px solid var(--rule)" : "none", paddingTop: i ? "10px" : "0" }}>
+        <label class="field" style=${{ width: "86px" }}><span>At time</span><input class="input mono" inputmode="decimal" value=${a.tLo || ""} onInput=${(e) => set(i, { tLo: e.target.value })} /></label>
+        <label class="field" style=${{ width: "86px" }}><span>…to</span><input class="input mono" inputmode="decimal" placeholder="same" value=${a.tHi || ""} onInput=${(e) => set(i, { tHi: e.target.value })} /></label>
+        <label class="field" style=${{ width: "80px" }}><span>Vol (mL)</span><input class="input mono" inputmode="decimal" value=${a.volMl ?? "0"} onInput=${(e) => set(i, { volMl: e.target.value })} /></label>
+        <button class="btn ghost small" onClick=${() => act.setDesign({ adds: adds.filter((_, j) => j !== i) })} aria-label=${"Remove addition " + (i + 1)}>✕</button>
+        <div style=${{ flexBasis: "100%" }}></div>
+        ${(a.species || []).map((x, k) => html`<div key=${k} class="row" style=${{ alignItems: "flex-end", gap: "6px" }}>
+          <label class="field" style=${{ width: "92px" }}><span>Species</span>
+            <select class="input" value=${x.name} onChange=${(e) => setSp(i, k, { name: e.target.value })}>${species.map((s) => html`<option key=${s} value=${s}>${s}</option>`)}</select></label>
+          <label class="field" style=${{ width: "80px" }}><span>mmol</span><input class="input mono" inputmode="decimal" value=${x.lo || ""} onInput=${(e) => setSp(i, k, { lo: e.target.value })} /></label>
+          <label class="field" style=${{ width: "80px" }}><span>…to</span><input class="input mono" inputmode="decimal" placeholder="same" value=${x.hi || ""} onInput=${(e) => setSp(i, k, { hi: e.target.value })} /></label>
+          ${a.species.length > 1 && html`<button class="btn ghost small" onClick=${() => set(i, { species: a.species.filter((_, j) => j !== k) })} aria-label="Remove species">✕</button>`}
+        </div>`)}
+        <button class="btn small ghost" onClick=${() => set(i, { species: [...(a.species || []), { name: species[0], lo: "", hi: "" }] })}>+ species</button>
+      </div>`)}
+      <div><button class="btn small" onClick=${() => act.setDesign({ adds: [...adds, { tLo: "", tHi: "", volMl: "0", species: [{ name: species[0], lo: "", hi: "" }] }] })}>Add a re-addition</button></div>
+    </div>
+  </section>`;
+}
+
+function DesignMeasurePanel({ S, act, built }) {
+  const d = S.design;
+  const measure = built.measure;
+  return html`<section class="panel">
+    <div class="panel-h"><h2>Measurement</h2><span class="hint">what you can follow, and how noisy it is</span></div>
+    <div class="panel-b">
+      <div class="chips">${built.species.map((s) => html`<${Chip} key=${s} label=${s} on=${measure.includes(s)}
+        onToggle=${() => act.setDesign({ measure: measure.includes(s) ? measure.filter((x) => x !== s) : [...measure, s] })} />`)}</div>
+      <div class="row">
+        <label class="field" style=${{ width: "120px" }}><span>Noise (%)</span>
+          <input class="input mono" inputmode="decimal" value=${d.noisePct} onInput=${(e) => act.setDesign({ noisePct: e.target.value })} /></label>
+        <label class="field" style=${{ width: "110px" }}><span>Time points</span>
+          <input class="input mono" inputmode="numeric" value=${d.nPoints} onInput=${(e) => act.setDesign({ nPoints: e.target.value })} /></label>
+        <label class="field" style=${{ flex: "1 1 150px" }}><span>Sampling times</span>
+          <select class="input" value=${d.placement} onChange=${(e) => act.setDesign({ placement: e.target.value })}>
+            <option value="optimized">placed where the curves differ</option>
+            <option value="even">evenly spaced</option>
+          </select></label>
+      </div>
+      <label class="row" style=${{ gap: "6px" }}><input type="checkbox" checked=${d.measureMode === "best"} onChange=${() => act.setDesign({ measureMode: d.measureMode === "best" ? "fixed" : "best" })} />
+        <span class="hint">let the run also try smaller sets of these species, to show which are worth following</span></label>
+      <p class="hint">Noise is a percentage of the largest value each species reaches, so the separation below is in units of the measurement error.</p>
+    </div>
+  </section>`;
+}
+
+function DesignRunPanel({ S, act, built, DG }) {
+  const d = S.design;
+  const p = DG.progress;
+  const phaseText = { screen: "trying conditions", draws: "drawing constants that still fit", robust: "checking against those constants", verify: "refitting the rival mechanisms" };
+  return html`<section class="panel">
+    <div class="panel-h"><h2>Search</h2>${DG.res && html`<span class="pill">${DG.res.screened} tried · ${(DG.res.ms / 1000).toFixed(1)} s</span>`}</div>
+    <div class="panel-b">
+      <label class="field"><span>Follow-up experiments to design: ${d.nExp}</span>
+        <input type="range" min="1" max="8" step="1" value=${d.nExp} onInput=${(e) => act.setDesign({ nExp: Number(e.target.value) })} /></label>
+      <div class="row">
+        <label class="field" style=${{ width: "110px" }}><span>Conditions tried</span><input class="input mono" inputmode="numeric" value=${d.nCandidates} onInput=${(e) => act.setDesign({ nCandidates: e.target.value })} /></label>
+        <label class="field" style=${{ width: "110px" }}><span>Constant draws</span><input class="input mono" inputmode="numeric" value=${d.nDraws} onInput=${(e) => act.setDesign({ nDraws: e.target.value })} /></label>
+        <label class="field" style=${{ width: "110px" }}><span>Sets refitted</span><input class="input mono" inputmode="numeric" value=${d.nVerify} onInput=${(e) => act.setDesign({ nVerify: e.target.value })} /></label>
+        <label class="field" style=${{ width: "90px" }}><span>Seed</span><input class="input mono" inputmode="numeric" value=${d.seed} onInput=${(e) => act.setDesign({ seed: e.target.value })} /></label>
+      </div>
+      <div class="row">
+        <label class="row" style=${{ gap: "6px" }}><input type="checkbox" checked=${d.rank === "robust"} onChange=${() => act.setDesign({ rank: d.rank === "robust" ? "point" : "robust" })} /><span class="hint">rank by the worst case over the drawn constants</span></label>
+        <label class="row" style=${{ gap: "6px" }}><input type="checkbox" checked=${d.allowRepeat !== false} onChange=${() => act.setDesign({ allowRepeat: d.allowRepeat === false })} /><span class="hint">allow the same conditions twice</span></label>
+      </div>
+      ${built.bad.length ? html`<ul class="hint" style=${{ margin: 0, paddingLeft: "18px" }}>${built.bad.slice(0, 4).map((b, i) => html`<li key=${i}>${b}</li>`)}</ul>` : null}
+      ${DG.busy
+        ? html`<div class="field">
+            <div class="bar"><i style=${{ width: `${p ? Math.round((100 * p.done) / Math.max(1, p.total)) : 0}%` }}></i></div>
+            <span class="hint">${p ? `${phaseText[p.phase] || p.phase} · ${p.done}/${p.total}` : "starting"}</span>
+            <button class="btn small" onClick=${DG.stop}>Stop</button>
+          </div>`
+        : html`<button class="btn primary big" disabled=${!built.ready} onClick=${DG.run}>Design ${plural(d.nExp, "experiment")}</button>`}
+      ${DG.error && html`<p class="hint" style=${{ color: "var(--bad)" }}>${DG.error}</p>`}
+    </div>
+  </section>`;
+}
+
+/** How far the mechanisms are apart, as a number the Results tab's BIC scale can read. */
+function DesignSummaryPanel({ S, act, DG }) {
+  const res = DG.res;
+  if (!res) {
+    return html`<section class="panel"><div class="plot-empty"><div>
+      <p>Set the conditions you could run on the left, then press <b>Design experiments</b>.</p>
+      <p class="hint">The run simulates every fitted mechanism under each candidate condition, lets the rival mechanisms refit their own constants, and reports what separation survives.</p>
+    </div></div></section>`;
+  }
+  const sel = Math.min(S.design.setSize ?? res.sets.length, res.sets.length) - 1;
+  const set = res.sets[Math.max(0, sel)];
+  const ver = res.verify.find((v) => v.size === (set && set.size));
+  return html`<section class="panel">
+    <div class="panel-h"><h2>What these experiments would settle</h2>
+      ${ver ? html`<span class=${"pill " + dbicPill(ver.worstDBic)}>weakest pair ΔBIC ${fmt(ver.worstDBic, 3)} · ${evidenceOf(ver.worstDBic)}</span>`
+        : html`<span class="pill warn">not refitted</span>`}</div>
+    <div class="panel-b">
+      <div class="tablewrap"><table>
+        <thead><tr><th>Experiments</th><th class="n">Separation (screen)</th><th class="n">ΔBIC after refitting</th><th>Evidence</th><th></th></tr></thead>
+        <tbody>${res.sets.map((s) => {
+          const v = res.verify.find((x) => x.size === s.size);
+          const on = s.size === (set && set.size);
+          return html`<tr key=${s.size} style=${{ background: on ? "var(--accent-soft)" : "" }}>
+            <td>${s.size}</td>
+            <td class="n">${fmt(s.worst, 4)}</td>
+            <td class="n">${v ? fmt(v.worstDBic, 4) : "—"}</td>
+            <td>${v ? evidenceOf(v.worstDBic) : html`<span class="hint">raise “sets refitted”</span>`}</td>
+            <td><button class="btn ghost small" onClick=${() => act.setDesign({ setSize: s.size, sel: 0 })}>show</button></td>
+          </tr>`;
+        })}</tbody>
+      </table></div>
+      <p class="hint">The screen column is the separation in units of measurement noise, with each rival allowed to shift its constants to first order; it adds up over experiments. The ΔBIC column is the honest version: each mechanism in turn is taken as true, every rival is refitted to the data it would produce <i>together with</i> the runs already done, and the two are compared exactly as the Results tab would. Kass &amp; Raftery call above 10 very strong.</p>
+      ${ver && ver.byPair.length > 1 && html`<div class="tablewrap"><table>
+        <thead><tr><th>Pair</th><th class="n">ΔBIC</th><th>Evidence</th></tr></thead>
+        <tbody>${ver.byPair.map((bp, i) => html`<tr key=${i}><td>${bp.names.join(" vs ")}</td><td class="n">${fmt(bp.dBic, 4)}</td><td>${evidenceOf(bp.dBic)}</td></tr>`)}</tbody>
+      </table></div>`}
+      ${ver && html`<details><summary class="hint">Which mechanism could be mistaken for which</summary>
+        <div class="tablewrap" style=${{ marginTop: "8px" }}><table>
+          <thead><tr><th>If this is true</th><th>…this rival</th><th class="n">misfit it cannot shed</th><th class="n">ΔBIC</th></tr></thead>
+          <tbody>${ver.rows.filter((r) => r.ok).map((r, i) => html`<tr key=${i}>
+            <td>${r.truth}</td><td>${r.rival}</td><td class="n">${fmt(r.lambda, 4)}</td><td class="n">${fmt(r.dBic, 4)}</td></tr>`)}</tbody>
+        </table></div>
+        <p class="hint">A rival that drops to nearly zero misfit can reproduce the other mechanism's data, and only loses on the number of constants. That is what happens when one mechanism contains the other.</p>
+      </details>`}
+      ${res.haveDraws
+        ? html`<p class="hint">Constants drawn from the region the data already collected cannot rule out: ${res.draws.filter(Boolean).map((d) => `${d.mech} ${d.accepted}/${d.tried}`).join(", ")}.</p>`
+        : html`<p class="hint">Ranked at the fitted constants only - set “constant draws” above zero to allow for their uncertainty.</p>`}
+    </div>
+  </section>`;
+}
+
+/** The designed runs themselves, and the curves they are predicted to give. */
+function DesignPlanPanel({ S, act, DG, built, tick }) {
+  const res = DG.res;
+  if (!res) return null;
+  const sel = Math.min(S.design.setSize ?? res.sets.length, res.sets.length) - 1;
+  const set = res.sets[Math.max(0, sel)];
+  if (!set) return null;
+  const i = Math.min(S.design.sel || 0, set.conds.length - 1);
+  const cond = set.conds[i];
+  const t = tokens();
+  const color = speciesColors(S, t);
+  const dash = ["solid", "dash", "dot", "dashdot", "longdash", "longdashdot", "solid", "dash"];
+
+  // dense curves for the picture, markers at the sampling times the design asks for
+  const traces = [];
+  const dense = { ...cond, times: D.evenTimes(cond.tEnd || Math.max(...cond.times), 160) };
+  built.mechs.forEach((m, mi) => {
+    let runs;
+    try { runs = D.simulateConditions(m.problem, m.params, [dense, cond]); } catch { return; }
+    const [curve, pts] = runs;
+    if (curve.failed) return;
+    for (const s of cond.measured) {
+      traces.push({ x: curve.time, y: curve[s], type: "scatter", mode: "lines", name: `${m.name} · ${s}`,
+        line: { color: color(s), width: 2, dash: dash[mi % dash.length] }, hovertemplate: `${m.name} ${s}: %{y:.4g}<extra></extra>` });
+      if (!pts.failed && mi === 0) {
+        traces.push({ x: pts.time, y: pts[s], type: "scatter", mode: "markers", name: `sample ${s}`,
+          marker: { color: color(s), size: 7, symbol: "circle-open", line: { width: 2 } }, showlegend: false,
+          hovertemplate: `sample t=%{x:.4g}<extra></extra>` });
+      }
+    }
+  });
+  const shapes = (cond.adds || []).map((a) => ({ type: "line", x0: a.t, x1: a.t, yref: "paper", y0: 0, y1: 1, line: { color: t.muted, width: 1, dash: "dot" } }));
+  const layout = {
+    margin: { l: 56, r: 12, t: 10, b: 44 }, height: 330, shapes,
+    xaxis: { title: { text: "time" }, gridcolor: t.grid, zeroline: false },
+    yaxis: { title: { text: "concentration" }, gridcolor: t.grid, zeroline: false },
+    legend: { orientation: "h", y: -0.22 }, paper_bgcolor: "rgba(0,0,0,0)", plot_bgcolor: "rgba(0,0,0,0)", font: { color: t.ink },
+  };
+  const cand = res.candidates.find((c) => c.label === cond.label);
+  return html`<section class="panel">
+    <div class="panel-h"><h2>The ${plural(set.conds.length, "experiment")} to run</h2>
+      <div class="chips">${set.conds.map((c, k) => html`<button key=${k} class=${"btn small" + (k === i ? " on" : "")} onClick=${() => act.setDesign({ sel: k })}>${k + 1}</button>`)}</div>
+      ${set.conds.filter((c) => c.label === cond.label).length > 1 && html`<span class="pill warn">repeat of the same conditions</span>`}</div>
+    <div class="panel-b">
+      <div class="row">
+        <div class="tablewrap" style=${{ flex: "1 1 260px" }}><table>
+          <tbody>
+            <tr><td>Starting concentrations</td><td class="mono">${Object.entries(cond.y0).filter(([, v]) => Number(v) > 0).map(([s, v]) => `${s} ${fmt(v, 4)}`).join(", ")}</td></tr>
+            ${(cond.adds || []).length ? html`<tr><td>Re-additions</td><td class="mono">${cond.adds.map((a) => `${a.species.map((x) => `${fmt(x.mmol, 3)} mmol ${x.name}`).join(" + ")} in ${fmt(a.volMl, 3)} mL at t = ${fmt(a.t, 4)}`).join("; ")}</td></tr>` : null}
+            <tr><td>Measure</td><td class="mono">${cond.measured.join(", ")}</td></tr>
+            <tr><td>Sampling times</td><td class="mono">${cond.times.map((x) => fmt(x, 4)).join(", ")}</td></tr>
+          </tbody>
+        </table></div>
+      </div>
+      <${Plot} traces=${traces} layout=${layout} label=${`Predicted curves of each mechanism under designed experiment ${i + 1}`} />
+      <p class="hint">Dashed and solid lines are the mechanisms; circles mark the sampling times the design asks for${(cond.adds || []).length ? "; dotted verticals are the re-additions" : ""}. Where the lines run together, that stretch of the run tells you nothing.</p>
+      ${cand && cand.bySpecies && html`<details><summary class="hint">What each species on its own would be worth here</summary>
+        <div class="tablewrap" style=${{ marginTop: "8px" }}><table>
+          <thead><tr><th>Measure only…</th><th class="n">separation of the weakest pair</th></tr></thead>
+          <tbody>${Object.entries(cand.bySpecies).sort((a, b) => b[1] - a[1]).map(([s, v]) => html`<tr key=${s}><td class="mono">${s}</td><td class="n">${fmt(v, 4)}</td></tr>`)}</tbody>
+        </table></div>
+        <p class="hint">Includes species you may not be able to follow; it is there to show what would be gained if you could.</p>
+      </details>`}
+    </div>
+  </section>`;
+}
+
+function DesignHandoffPanel({ S, act, DG, built }) {
+  const res = DG.res;
+  if (!res) return null;
+  const sel = Math.min(S.design.setSize ?? res.sets.length, res.sets.length) - 1;
+  const set = res.sets[Math.max(0, sel)];
+  if (!set) return null;
+  const species = built.species;
+  const cols = (c) => [...new Set([...c.measured, ...species.filter((s) => Number(c.y0[s]) > 0)])];
+  const addToData = () => {
+    let files = S.files, additions = S.additions;
+    if (S.example) { toastSafe(act, "The example session is replaced by your own files when you add one."); }
+    const added = [];
+    set.conds.forEach((c, k) => {
+      let name = `design_${k + 1}.csv`;
+      let n = 1;
+      while (files.some((f) => f.name === name)) name = `design_${k + 1}_${++n}.csv`;
+      const table = E.parseCsv(D.templateCsv(c, cols(c)), name);
+      const id = uid();
+      files = [...files, { id, name, table, deleted: [] }];
+      const ev = D.additionsJson(c);
+      if (ev.length) additions = [...additions, { fileId: id, events: ev }];
+      added.push(name);
+    });
+    act.set({ files, additions, example: false });
+    act.toast(`Added ${added.join(", ")} to the Data tab - fill in the measured columns after the run.`, "good");
+  };
+  return html`<section class="panel">
+    <div class="panel-h"><h2>Take it to the bench</h2><span class="hint">and back again</span></div>
+    <div class="panel-b">
+      <p class="hint">Each designed run becomes a time course with the sampling times and the loading already in it, plus its re-additions. Run the experiment, fill in the measured columns, refit on the Model tab, and come back here to design the next one.</p>
+      <div class="row">
+        <button class="btn primary" onClick=${addToData}>Add ${plural(set.conds.length, "run")} to the Data tab</button>
+        <button class="btn" onClick=${() => set.conds.forEach((c, k) => act.save(`design_${k + 1}.csv`, D.templateCsv(c, cols(c))))}>Download the templates</button>
+        <button class="btn" onClick=${() => act.save("design.json", JSON.stringify(set.conds.map((c) => ({ conditions: c, re_additions: D.additionsJson(c) })), null, 2))}>Download the plan</button>
+      </div>
+    </div>
+  </section>`;
+}
+
+function DesignCandidatesPanel({ S, act, DG }) {
+  const res = DG.res;
+  if (!res) return null;
+  const d = S.design;
+  const rows = d.showAll ? res.candidates : res.candidates.slice(0, 8);
+  return html`<section class="panel">
+    <div class="panel-h"><h2>Conditions ranked</h2><span class="hint">${plural(res.candidates.length, "candidate")} scored of ${res.screened} tried</span></div>
+    <div class="panel-b">
+      <div class="tablewrap"><table class="orders">
+        <thead><tr><th>Conditions</th><th>Measure</th><th class="n">Screen</th><th class="n">Worst case</th><th class="n">Before the rival refits</th></tr></thead>
+        <tbody>${rows.map((c, i) => html`<tr key=${i}>
+          <td class="mono">${Object.entries(c.cond.y0).filter(([, v]) => Number(v) > 0).map(([s, v]) => `${s} ${fmt(v, 3)}`).join(" · ")}${c.cond.adds && c.cond.adds.length ? ` · +${c.cond.adds.map((a) => a.species.map((x) => x.name).join("/")).join(",")} @ ${c.cond.adds.map((a) => fmt(a.t, 3)).join(",")}` : ""} · to ${fmt(c.cond.tEnd, 3)}</td>
+          <td class="mono">${c.measured.join("+")}</td>
+          <td class="n">${fmt(c.worst, 4)}</td>
+          <td class="n">${c.robust ? fmt(c.worstRobust, 4) : "—"}</td>
+          <td class="n">${fmt(Math.min(...c.raw), 4)}</td>
+        </tr>`)}</tbody>
+      </table></div>
+      ${res.candidates.length > 8 && html`<div><button class="btn small ghost" onClick=${() => act.setDesign({ showAll: !d.showAll })}>${d.showAll ? "Show fewer" : `Show all ${res.candidates.length}`}</button></div>`}
+      <p class="hint">The last column is how far apart the curves look before the rival mechanism is allowed to adjust its constants. Where it is large and the screen column is small, the difference is one the rival can absorb - a condition that looks promising on a plot and settles nothing.</p>
+    </div>
+  </section>`;
+}
+
+const toastSafe = (act, msg) => { try { act.toast(msg); } catch { /* no toast here */ } };
+
+function DesignTab({ S, act, tick, DG }) {
+  if (!designFitted(S).length) {
+    return html`<section class="panel"><div class="plot-empty"><div>
+      <p>Fit at least two mechanisms on the Model tab first.</p>
+      <p class="hint">This tab starts from fitted constants: it asks which experiment would next tell those mechanisms apart.</p>
+      <button class="btn primary" onClick=${() => act.tab("model")}>Go to the Model tab</button>
+    </div></div></section>`;
+  }
+  const built = buildDesignSpec(S);
+  return html`<div class="bench orders">
+    <div class="col">
+      <${DesignMechPanel} S=${S} act=${act} />
+      <${DesignConditionPanel} S=${S} act=${act} built=${built} />
+      <${DesignAddsPanel} S=${S} act=${act} built=${built} />
+      <${DesignMeasurePanel} S=${S} act=${act} built=${built} />
+      <${DesignRunPanel} S=${S} act=${act} built=${built} DG=${DG} />
+    </div>
+    <div class="col">
+      <${DesignSummaryPanel} S=${S} act=${act} DG=${DG} />
+      <${DesignPlanPanel} S=${S} act=${act} DG=${DG} built=${built} tick=${tick} />
+      <${DesignHandoffPanel} S=${S} act=${act} DG=${DG} built=${built} />
+      <${DesignCandidatesPanel} S=${S} act=${act} DG=${DG} />
+    </div>
+  </div>`;
+}
+
 // ---------------------------------------------------------------- app
 
 function App() {
@@ -1630,6 +2167,7 @@ function App() {
 
   const R = useResults(S);
   const OR = useOrders(S, tab === "orders");
+  const DG = useDesign(S);
 
   if (!S) return html`<div class="plot-empty">Loading…</div>`;
 
@@ -1643,6 +2181,7 @@ function App() {
     setEditor: (patch) => up((n) => { n.editor = { ...n.editor, ...patch }; }),
     setResults: (patch) => up((n) => { n.results = { ...n.results, ...patch }; }),
     setOrders: (patch) => up((n) => { n.orders = { ...n.orders, ...patch }; }),
+    setDesign: (patch) => up((n) => { n.design = { ...n.design, ...patch }; }),
     confirm: (text, yes, onYes) => setModal({ kind: "confirm", text, yes, onYes }),
     save: (name, data) => saveFile(name, data, toast),
     async addFiles(list) {
@@ -1902,7 +2441,7 @@ function App() {
     <header class="top"><div class="top-in">
       <div class="brand"><h1>RE-ADD Modeler</h1><span class="sub">kinetic fits with re-additions</span></div>
       <nav class="tabs" role="tablist" aria-label="Steps">
-        ${[["data", "Data", 1], ["model", "Model", 2], ["results", "Results", 3], ["orders", "Orders", 4]].map(([id, label, n]) => html`<button role="tab" class="tab" aria-selected=${tab === id} onClick=${() => goTab(id)} title=${id === "orders" ? "Reaction orders from the rates, no mechanism needed" : ""}><span class="step">${n}</span>${label}</button>`)}
+        ${[["data", "Data", 1], ["model", "Model", 2], ["results", "Results", 3], ["orders", "Orders", 4], ["design", "Design", 5]].map(([id, label, n]) => html`<button role="tab" class="tab" aria-selected=${tab === id} onClick=${() => goTab(id)} title=${id === "orders" ? "Reaction orders from the rates, no mechanism needed" : id === "design" ? "Design the follow-up experiment that would tell the fitted mechanisms apart" : ""}><span class="step">${n}</span>${label}</button>`)}
       </nav>
       <span class="spacer"></span>
       <div class="session-actions">
@@ -1925,6 +2464,7 @@ function App() {
       </div>`}
       ${tab === "results" && html`<${ResultsTab} S=${S} act=${act} tick=${tick} R=${R} />`}
       ${tab === "orders" && html`<${OrdersTab} S=${S} act=${act} tick=${tick} OR=${OR} />`}
+      ${tab === "design" && html`<${DesignTab} S=${S} act=${act} tick=${tick} DG=${DG} />`}
       <footer class="small muted" style=${{ marginTop: "24px", display: "flex", gap: "8px", flexWrap: "wrap", alignItems: "center" }}>
         <span>Web version of the <a href="https://gitlab.com/heingroup/re_add_modeler">RE-ADD Modeler</a> desktop app by Finn Bork (MIT license). The optimization methods are COPASI 4.48's own source code (Artistic License 2.0; Praxis routines LGPL), compiled to run in your browser; the model is simulated by this page. Your files never leave your computer.</span>
         <a class="btn ghost small" href=${SOURCE_URL}>Source code on GitHub</a>
