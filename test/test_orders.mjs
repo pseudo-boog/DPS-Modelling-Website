@@ -245,5 +245,40 @@ for (const ref of refFits) {
   check("rate fit with deactivation models runs", rr.mode === "rates" && rr.fits.every((f) => Number.isFinite(f.bic)), rr.fits.map((f) => `${f.model} Δ${f.delta.toFixed(1)}`).join(", "));
 }
 
+// 9. off-cycle loss of the catalyst: cat + E -> cat1 (k1), cat1 + A -> cat + P (k2), cat1 <=> catX + L (k3, kr3),
+// catX -> dead (k4). The loss is from cat1, so it competes with A (κ = k3/k2) and free L reverses it (Krev = kr3/k4).
+{
+  const ms = (s) => ({ species: s, source: "measured" }), ch = (s) => ({ species: s, source: "charged" });
+  const k1 = 23.3, k2 = 21, k4 = 0.102;
+  const sim = (name, E0, A0, L0, { k3 = 0.0279, kr3 = 2.46, kself = 0, cat0 = 0.005 } = {}) => {
+    let y = [E0, A0, cat0, 0, 0, 0, L0]; // E A cat cat1 P catX L
+    const f = ([E, A, c, c1, , cX, L]) => { const r1 = k1 * c * E, r2 = k2 * c1 * A, r3 = k3 * c1 - kr3 * cX * L; return [-r1, -r2, r2 - r1 - kself * c, r1 - r2 - r3 - kself * c1, r2, r3 - k4 * cX, r3]; };
+    const N = 25, sub = 500, dt = 125 / (N - 1) / sub, tt = [], cols = { E: [], A: [], P: [] };
+    for (let i = 0; i < N; i++) {
+      tt.push(i * sub * dt); cols.E.push(y[0]); cols.A.push(y[1]); cols.P.push(y[4]);
+      for (let s = 0; s < sub; s++) { const a = f(y), b = f(y.map((v, q) => v + a[q] * dt / 2)); y = y.map((v, q) => v + b[q] * dt); }
+    }
+    const one = (v) => Float64Array.from(tt, (_, i) => (i ? NaN : v));
+    return { name, events: [], table: { columns: ["time", "E", "A", "P", "cat", "L"], nrows: N, data: { time: Float64Array.from(tt), E: Float64Array.from(cols.E), A: Float64Array.from(cols.A), P: Float64Array.from(cols.P), cat: one(cat0), L: one(L0) } } };
+  };
+  const four = (o = {}) => [sim("r1", 0.5, 0.5, 0.01, o), sim("r2", 0.5, 0.75, 0.015, o), sim("r3", 0.5, 0.75, 0, o), sim("r4", 0.75, 0.5, 0, o)];
+  const spec = { rate: { species: "P", sign: 1 }, terms: [ms("E"), ms("A"), ch("cat")], binders: [ms("E"), ms("A")], deactivators: [], selfDecay: true, competitors: [ms("A")], reversers: [ch("L")], catalyst: "cat", minRate: "", minConc: "", minInhib: "", window: 2, fitTo: "curves" };
+  const ids = O.orderModels({ ...spec, binders: [] }).map((m) => m.id).join(", ");
+  check("off-cycle loss models", ids === "power, power+self, power+via:A, power+self+rev, power+via:A+rev", ids);
+  const res = O.analyseDataSet(four(), spec), f = res.fits.find((x) => x.model === "sat:all+via:A+rev"), d = f.deactivation[0];
+  const next = Math.min(...res.fits.filter((x) => x !== f && Number.isFinite(x.delta)).map((x) => x.delta));
+  check("off-cycle loss: the loss that competes with A and is reversed by L is chosen", f.delta === 0 && next > 10, `next model ΔBIC ${next.toFixed(0)}`);
+  check("off-cycle loss: orders, κ = k3/k2 and Krev = kr3/k4 recovered", Math.abs(f.orders[0] - 1) < 0.05 && Math.abs(f.orders[1] - 1) < 0.05 && Math.abs(d.kappa / (0.0279 / k2) - 1) < 0.1 && Math.abs(f.reversal[0].value / (2.46 / k4) - 1) < 0.3, // Krev comes out low: catX takes 1/k4 = 10 time units to build up
+    `E ${f.orders[0].toFixed(3)} A ${f.orders[1].toFixed(3)} κ ${d.kappa.toPrecision(3)} (${(0.0279 / k2).toPrecision(3)}) Krev ${f.reversal[0].value.toFixed(1)} (${(2.46 / k4).toFixed(1)})`);
+  const self = O.analyseDataSet(four({ k3: 0, kr3: 0, kself: 0.02 }), spec), sb = self.fits.find((x) => x.delta === 0), sf = self.fits.find((x) => x.model === "sat:all+self");
+  check("a catalyst lost on its own: spontaneous loss is chosen and kd recovered", sb.model.startsWith("sat:all+self") && Math.abs(sf.deactivation[0].value / 0.02 - 1) < 0.1, `${sb.model}, kd ${sf.deactivation[0].value.toPrecision(3)}`);
+  // runs that differ by 1-2% in catalyst loading (weighing, or noise on the first row) give no catalyst order
+  const uneven = [0.00505, 0.00494, 0.00502, 0.00498].map((cat0, i) => { const r = four()[i]; r.table.data.cat[0] = cat0; return r; });
+  const pu = O.analyseDataSet(uneven, { ...spec, selfDecay: false, competitors: [], reversers: [], binders: [] }).fits[0];
+  check("nearly equal catalyst loadings count as constant", pu.dropped.includes(2) && Number.isNaN(pu.orders[2]));
+  const rates = O.analyseDataSet(four(), { ...spec, fitTo: "rates" });
+  check("rate fits say that competing loss needs the curve", /curve/.test(rates.fits.find((x) => x.model === "power+via:A").problem) && rates.fits.some((x) => x.delta === 0));
+}
+
 console.log(fails ? `\n${fails} FAILED` : "\nall passed");
 process.exit(fails ? 1 : 0);

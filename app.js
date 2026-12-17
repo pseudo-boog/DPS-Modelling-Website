@@ -62,7 +62,7 @@ const optionText = (st, method, name) => { const v = st.mp && st.mp[method.id] &
 const TABS = ["data", "model", "results", "orders"];
 const DEFAULT_REACTIONS = ["A + cat -> cat1", "cat1 + B -> cat2", "cat2 -> P + cat"];
 /** Orders tab settings; null / {} mean "the default for the loaded files". */
-const DEFAULT_ORDERS = { rate: null, roles: {}, each: null, pool: null, ...O.ORDER_DEFAULTS, sel: null, view: "" };
+const DEFAULT_ORDERS = { rate: null, roles: {}, selfDecay: false, each: null, pool: null, ...O.ORDER_DEFAULTS, sel: null, view: "" };
 const emptyRows = (rx = DEFAULT_REACTIONS, n = 5) => {
   const rows = rx.map((r) => ({ rct: r, k: "", kN: "" }));
   while (rows.length < n) rows.push({ rct: "", k: "", kN: "" });
@@ -1135,7 +1135,9 @@ function orderSetup(S) {
     };
     if (!c.measured) r.source = "charged";
     if (isRate) r.source = "measured";
-    return { ...c, order: r.order, bind: r.bind, deact: !!r.deact, source: r.source, isRate, catalyst };
+    // its part in losing the catalyst: "by" deactivates it, "via" competes with the loss, "rev" reverses it
+    const off = ["by", "via", "rev"].includes(r.off) ? r.off : r.off === undefined && r.deact ? "by" : "";
+    return { ...c, order: r.order, bind: r.bind, off, source: r.source, isRate, catalyst };
   });
   const bad = ["minRate", "minConc", "minInhib"].filter((k) => String(o[k] ?? "").trim() !== "" && !Number.isFinite(Number(o[k])));
   const thr = (k) => (String(o[k] ?? "").trim() === "" ? "" : Number(o[k]));
@@ -1143,7 +1145,10 @@ function orderSetup(S) {
     rate,
     terms: roles.filter((r) => r.order).map((r) => ({ species: r.species, source: r.source })),
     binders: roles.filter((r) => r.bind).map((r) => ({ species: r.species, source: r.source })),
-    deactivators: roles.filter((r) => r.deact).map((r) => ({ species: r.species, source: r.source })),
+    deactivators: roles.filter((r) => r.off === "by").map((r) => ({ species: r.species, source: r.source })),
+    selfDecay: !!o.selfDecay,
+    competitors: roles.filter((r) => r.off === "via").map((r) => ({ species: r.species, source: r.source })),
+    reversers: roles.filter((r) => r.off === "rev").map((r) => ({ species: r.species, source: r.source })),
     catalyst: (roles.find((r) => r.catalyst && r.order && r.source === "charged") || roles.find((r) => r.catalyst) || {}).species || null,
     minRate: thr("minRate"), minConc: thr("minConc"), minInhib: thr("minInhib"), window: Number(o.window) || 2,
     fitTo: o.fitTo === "rates" ? "rates" : "curves",
@@ -1186,10 +1191,15 @@ function ordersInWorker(jobs) {
   const id = ++ordersJob;
   return new Promise((resolve, reject) => { ordersWaiting.set(id, { resolve, reject }); ordersWorker.postMessage({ id, jobs }); });
 }
+/** Stops fits that are no longer wanted (the settings changed), so the new ones start at once. */
+function cancelOrders() {
+  if (!ordersWorker || !ordersWaiting.size) return;
+  ordersWorker.terminate(); ordersWorker = null; ordersWaiting.clear();
+}
 function useOrders(S, active) {
   // the plot selection (sel, view) doesn't change the fits
   const o = S && S.orders;
-  const key = o ? JSON.stringify([o.rate, o.roles, o.each, o.pool, o.minRate, o.minConc, o.minInhib, o.window, o.fitTo]) : "";
+  const key = o ? JSON.stringify([o.rate, o.roles, o.selfDecay, o.each, o.pool, o.minRate, o.minConc, o.minInhib, o.window, o.fitTo]) : "";
   const setup = useMemo(() => (S && active ? orderSetup(S) : null), [S && S.files, S && S.additions, key, active]);
   const [state, setState] = useState({ setup: null, sets: [], busy: false });
   useEffect(() => {
@@ -1199,7 +1209,9 @@ function useOrders(S, active) {
     setState((st) => ({ ...st, busy: true }));
     const strip = (f) => ({ name: f.name, table: f.table, events: f.events });
     const jobs = setup.sets.map((ds) => ({ key: ds.key, files: ds.files.map(strip), spec: setup.spec }));
+    let finished = false;
     const done = (out) => {
+      finished = true;
       if (!live) return;
       setState({ setup, busy: false, sets: setup.sets.map((ds) => { const r = out.find((x) => x.key === ds.key); return r && r.res ? { ...ds, res: r.res } : { ...ds, error: r ? r.error : "not fitted" }; }) });
     };
@@ -1207,7 +1219,7 @@ function useOrders(S, active) {
       // no worker: fit here, after the page has drawn
       setTimeout(() => done(jobs.map((j) => { try { return { key: j.key, res: O.analyseDataSet(j.files, j.spec) }; } catch (e) { return { key: j.key, error: e.message }; } })), 0);
     });
-    return () => { live = false; };
+    return () => { live = false; if (!finished) cancelOrders(); };
   }, [setup]);
   if (!setup) return null;
   // the species panel follows the settings at once; the results show the last finished fits until the new ones are in
@@ -1218,14 +1230,17 @@ function useOrders(S, active) {
 const pm = (v, se, d = 2) => (!Number.isFinite(v) ? "—" : `${v.toFixed(d)}${Number.isFinite(se) ? ` ± ${se.toFixed(d)}` : ""}`);
 const sup = (x) => String(x).replace(/[-0-9.]/g, (c) => ({ "-": "⁻", ".": "·", 0: "⁰", 1: "¹", 2: "²", 3: "³", 4: "⁴", 5: "⁵", 6: "⁶", 7: "⁷", 8: "⁸", 9: "⁹" })[c]);
 const modelOf = (ds, f) => ds.res.models.find((m) => m.id === f.model);
-/** The catalyst-binding column of a fit: K's (or the order d of a power-law term). */
-function bindText(f, binders, deacts = []) {
-  const kd = (f.deactivation || []).map((b) => {
-    const s = deacts[b.j] ? deacts[b.j].species : "?";
-    if (b.limit === "zero") return `kd[${s}] → 0`;
-    if (b.limit === "infinite") return `kd[${s}] → ∞`;
-    return `kd[${s}] = ${fmt(b.value, 3)}${Number.isFinite(b.se) ? ` ± ${fmt(b.se, 2)}` : ""}`;
+/** The catalyst-binding column of a fit: K's (or the order d of a power-law term), kd's, κ and the K of a reversal. */
+function bindText(f, spec) {
+  const binders = spec.binders, loss = O.lossList(spec);
+  const val = (name, v, se) => `${name} = ${fmt(v, 3)}${Number.isFinite(se) ? ` ± ${fmt(se, 2)}` : ""}`;
+  const kd = (f.deactivation || []).flatMap((b) => {
+    const x = loss[b.j] || { species: "?" }, name = x.self || x.via ? "kd" : `kd[${x.species}]`;
+    if (b.limit) return [`${name} → ${b.limit === "zero" ? "0" : "∞"}`];
+    if (x.via) return [Number.isFinite(b.kappa) ? val(`κ[${x.species}]`, b.kappa, b.kappaSe) : "", val("mean kd", b.value, b.se)].filter(Boolean);
+    return [val(name, b.value, b.se)];
   });
+  for (const b of f.reversal || []) { const n = `Krev[${spec.reversers[b.j].species}]`; kd.push(b.limit ? `${n} → ${b.limit === "zero" ? "0" : "∞"}` : val(n, b.value, b.se)); }
   return [...f.binding.map((b) => {
     const s = binders[b.j].species;
     if (b.kind === "d") return `d[${s}] = ${pm(b.value, b.se)}`;
@@ -1240,8 +1255,13 @@ function rateLawText(spec) {
   const R = `${spec.rate.sign > 0 ? "" : "−"}d[${spec.rate.species}]/dt`;
   const prod = spec.terms.map((t, i) => `[${t.species}]ⁿ${sup(i + 1)}`).join(" ");
   const den = spec.binders.map((x) => `K[${x.species}]`).join(" + ");
-  const deact = spec.deactivators.map((x) => x.species).join(", ");
-  return { R, prod, den, deact, cat: spec.catalyst };
+  const c = spec.catalyst ? `[${spec.catalyst}]` : "active", rev = spec.reversers.map((x) => `Krev[${x.species}]`).join(" + ");
+  const ways = [
+    spec.deactivators.length && (spec.deactivators.length > 1 ? `(${spec.deactivators.map((x) => `kd[${x.species}]`).join(" + ")})` : `kd[${spec.deactivators[0].species}]`) + c,
+    spec.selfDecay && `kd${c}`,
+    ...spec.competitors.map((x) => `κ R/[${x.species}]`),
+  ].filter(Boolean);
+  return { R, prod, den, ways, rev, cat: spec.catalyst };
 }
 const csvCell = (v) => { const t = v === null || v === undefined ? "" : typeof v === "number" ? (Number.isFinite(v) ? String(v) : Number.isNaN(v) ? "" : String(v)) : String(v); return /[",\n]/.test(t) ? `"${t.replaceAll('"', '""')}"` : t; };
 const csvText = (rows) => rows.map((r) => r.map(csvCell).join(",")).join("\n") + "\n";
@@ -1251,11 +1271,13 @@ function orderResultsCsv(OR) {
   const spec = OR.setup.spec;
   const terms = spec ? spec.terms.map((t) => t.species) : [];
   const binders = spec ? spec.binders.map((t) => t.species) : [];
-  const deacts = spec ? spec.deactivators.map((t) => t.species) : [];
+  const loss = spec ? O.lossList(spec) : [], revs = spec ? spec.reversers.map((t) => t.species) : [];
+  const lossName = loss.map((x) => (x.self ? "kd_spontaneous" : x.via ? `kd_competing_${x.species}` : `kd_${x.species}`));
+  const lossCols = loss.flatMap((x, j) => [lossName[j], `${lossName[j]} SE`, ...(x.via ? [`kappa_${x.species}`, `kappa_${x.species} SE`] : [])]);
   const mode = spec && spec.fitTo === "curves" ? `curve of ${spec.rate.species}` : "rates (ln R)";
   const blank = (n) => Array(n).fill("");
-  const width = 2 * terms.length + 4 * binders.length + 2 * deacts.length;
-  const rows = [["data set", "files", "fitted to", "model", "n", ...terms.map((s) => `${s} order`), ...terms.map((s) => `${s} SE`), ...binders.flatMap((s) => [`K_${s}`, `K_${s} SE`, `d_${s}`, `d_${s} SE`]), ...deacts.flatMap((s) => [`kd_${s}`, `kd_${s} SE`]), "SSE", "BIC", "delta BIC", "note"]];
+  const width = 2 * terms.length + 4 * binders.length + lossCols.length + 2 * revs.length;
+  const rows = [["data set", "files", "fitted to", "model", "n", ...terms.map((s) => `${s} order`), ...terms.map((s) => `${s} SE`), ...binders.flatMap((s) => [`K_${s}`, `K_${s} SE`, `d_${s}`, `d_${s} SE`]), ...lossCols, ...revs.flatMap((s) => [`Krev_${s}`, `Krev_${s} SE`]), "SSE", "BIC", "delta BIC", "note"]];
   for (const ds of OR.sets) {
     const files = ds.files.map((f) => f.name).join("; ");
     if (ds.error) { rows.push([ds.name, files, mode, "", "", ...blank(width), "", "", "", ds.error]); continue; }
@@ -1266,11 +1288,13 @@ function orderResultsCsv(OR) {
         const b = f.binding.find((x) => x.j === j);
         if (!b) return blank(4);
         return b.kind === "K" ? [b.value, b.se, "", ""] : ["", "", b.value, b.se];
-      }), ...deacts.flatMap((_, j) => { const b = (f.deactivation || []).find((x) => x.j === j); return b ? [b.value, b.se] : blank(2); })];
+      }), ...loss.flatMap((x, j) => { const b = (f.deactivation || []).find((q) => q.j === j); return b ? [b.value, b.se, ...(x.via ? [b.kappa, b.kappaSe] : [])] : blank(x.via ? 4 : 2); }),
+      ...revs.flatMap((_, j) => { const b = (f.reversal || []).find((q) => q.j === j); return b ? [b.value, b.se] : blank(2); })];
       const note = [f.problem, f.dropped.length ? `not determined (constant): ${f.dropped.map((j) => terms[j]).join(", ")}` : "",
         ...f.binding.filter((b) => b.limit).map((b) => `K_${binders[b.j]} -> ${b.limit === "zero" ? "0" : "infinity"}`),
         ...f.binding.filter((b) => b.rel).map((b) => `K_${binders[b.j]}/K_${binders[b.rel.to]} = ${b.rel.value}`),
-        ...(f.deactivation || []).filter((b) => b.limit).map((b) => `kd_${deacts[b.j]} -> ${b.limit === "zero" ? "0" : "infinity"}`)].filter(Boolean).join("; ");
+        ...(f.deactivation || []).filter((b) => b.limit).map((b) => `${lossName[b.j]} -> ${b.limit === "zero" ? "0" : "infinity"}`),
+        ...(f.reversal || []).filter((b) => b.limit).map((b) => `Krev_${revs[b.j]} -> ${b.limit === "zero" ? "0" : "infinity"}`)].filter(Boolean).join("; ");
       rows.push([ds.name, files, mode, O.modelLabel(modelOf(ds, f), spec.binders, true), f.n, ...f.orders, ...f.se, ...cells, f.sse, f.bic, f.delta, note]);
     }
   }
@@ -1314,17 +1338,20 @@ function OrderRolesPanel({ act, setup }) {
           </select></label>
       </div>
       <div class="tablewrap"><table class="roles">
-        <thead><tr><th>Species</th><th>Conc.</th><th class="cbh" title="Fit an order n in this species">Order</th><th class="cbh" title="The species may bind (inhibit or saturate) the catalyst reversibly: fit 1/(1 + K[X])">Binds<br />cat.</th><th class="cbh" title="The species may deactivate the catalyst over time: the active catalyst decays as d[cat]/dt = −kd[X][cat]">Deacti­vates</th></tr></thead>
+        <thead><tr><th>Species</th><th>Conc.</th><th class="cbh" title="Fit an order n in this species">Order</th><th class="cbh" title="The species may bind (inhibit or saturate) the catalyst reversibly: fit 1/(1 + K[X])">Binds<br />cat.</th><th title="The species' part in losing the catalyst over time">Catalyst loss</th></tr></thead>
         <tbody>${roles.map((r) => html`<tr key=${r.species}>
           <td>${r.species}${r.isRate ? html` <span class="pill">rate</span>` : r.catalyst ? html` <span class="pill">catalyst</span>` : ""}</td>
           <td>${r.isRate || !r.measured ? html`<span class="small">${r.isRate || r.source === "measured" ? "measured" : "charged"}</span>`
             : html`<select class="input small-input" aria-label=${"Concentration of " + r.species} value=${r.source} onChange=${(e) => setRole(r.species, { source: e.target.value })}><option value="measured">measured</option><option value="charged">charged</option></select>`}</td>
           <td><input type="checkbox" class="cb" aria-label=${"Fit an order in " + r.species} checked=${r.order} onChange=${(e) => setRole(r.species, { order: e.target.checked })} /></td>
           <td><input type="checkbox" class="cb" aria-label=${r.species + " may bind the catalyst"} checked=${r.bind} onChange=${(e) => setRole(r.species, { bind: e.target.checked, inhib: undefined })} /></td>
-          <td><input type="checkbox" class="cb" aria-label=${r.species + " may deactivate the catalyst"} checked=${r.deact} onChange=${(e) => setRole(r.species, { deact: e.target.checked })} /></td>
+          <td><select class="input small-input" aria-label=${"Part of " + r.species + " in losing the catalyst"} value=${r.off} onChange=${(e) => setRole(r.species, { off: e.target.value, deact: undefined })}><option value="">–</option><option value="by">causes it</option><option value="via">competes</option><option value="rev">reverses it</option></select></td>
         </tr>`)}</tbody>
       </table></div>
-      <div class="note mono" style=${{ fontSize: "12px" }}>${law.R} = k${law.prod ? " · " + law.prod : ""}${law.den ? html`<br/>÷ (1 + ${law.den})` : ""}${law.deact ? html`<br/>${law.cat ? `[${law.cat}] = active catalyst, ` : "× active fraction, "}d[cat]/dt = −kd[${law.deact}][cat]` : ""}</div>
+      <label class="check"><input id="ord-self" type="checkbox" class="cb" checked=${!!o.selfDecay} onChange=${(e) => act.setOrders({ selfDecay: e.target.checked })} /> <span>The catalyst may also be lost on its own (first order)</span></label>
+      ${spec.reversers.length > 0 && !law.ways.length && html`<div class="note warn">${spec.reversers.map((x) => x.species).join(", ")} reverses a loss, but no loss is picked: set a species to "causes it" or "competes", or tick the box above.</div>`}
+      ${spec.fitTo === "rates" && (spec.competitors.length > 0 || spec.reversers.length > 0) && html`<div class="note warn">"Competes" and "reverses it" need <b>Fit to: the curve</b>.</div>`}
+      <div class="note mono" style=${{ fontSize: "12px" }}>${law.R} = k${law.prod ? " · " + law.prod : ""}${law.den ? html`<br/>÷ (1 + ${law.den})` : ""}${law.ways.length ? html`<br/>${law.cat ? `[${law.cat}] = active catalyst` : "× active fraction"}, lost at${law.ways.map((w, i) => html`<br/>${i ? "or " : "   "}${w}`)}${law.rev ? html`<br/>÷ (1 + ${law.rev})` : ""}` : ""}</div>
       <label class="field"><span>Fit to</span>
         <select id="ord-fit" class="input" value=${o.fitTo === "rates" ? "rates" : "curves"} onChange=${(e) => act.setOrders({ fitTo: e.target.value })}>
           <option value="curves">the [${rate.species}] curve (integrated rate law)</option>
@@ -1342,7 +1369,7 @@ function OrderRolesPanel({ act, setup }) {
         ${thr("minInhib", "Min conc. (binders)", "empty: 1% of each one's largest")}
       </div>
       ${bad.length > 0 && html`<div class="note bad">The thresholds must be numbers, or empty for automatic ones.</div>`}
-      <div class="small muted"><b>Order</b>: the rate goes as [X]ⁿ. <b>Binds cat.</b>: X ties up the catalyst reversibly and quickly (product inhibition, a substrate that saturates it, an additive): the free catalyst is a fraction 1/(1 + K[X]) of the total. Each binder is tested alone and all of them together, and a species can have both. <b>Deactivates</b>: X takes catalyst out of the cycle gradually (slow or irreversible binding, decomposition): the active catalyst decays as d[cat]/dt = −kd[X][cat], so its effect grows with exposure, not just with [X]. <b>Charged</b>: the first-row value (e.g. the catalyst loading) taken through each addition's dilution and added amount. <b>Fit to the curve</b> integrates the rate law between samples and fits it to the measured [${rate.species}] of each segment between additions: it uses every sample, so slow effects late in a run still count. <b>Fit to rates</b> uses ln R from the slope over the samples per rate (the reference script's method); the rate table, rate ratios and the thresholds (in the data's units) are about these rates.</div>`}
+      <div class="small muted"><b>Order</b>: the rate goes as [X]ⁿ. <b>Binds cat.</b>: X ties up the catalyst reversibly and quickly (product inhibition, a substrate that saturates it, an additive): the free catalyst is a fraction 1/(1 + K[X]) of the total. Each binder is tested alone and all of them together, and a species can have both. <b>Catalyst loss</b>: catalyst leaves the cycle gradually, so the effect grows with time, not just with concentrations. <i>Causes it</i>: X deactivates the catalyst, −kd[X][cat]. <i>Competes</i>: the loss is from the intermediate that X turns over (in cat1 + X → cat + P, cat1 can also lose a ligand and die), so more X means less loss: −κ R/[X], κ = k(loss)/k(X). <i>Reverses it</i>: X brings lost catalyst back (free ligand re-binding), which divides the loss by 1 + Krev[X]; a charged X also counts the ligand the catalyst has released (one per catalyst). Each way is tested as its own model. <b>Charged</b>: the first-row value (e.g. the catalyst loading) taken through each addition's dilution and added amount. <b>Fit to the curve</b> integrates the rate law between samples and fits it to the measured [${rate.species}] of each segment between additions: it uses every sample, so slow effects late in a run still count. <b>Fit to rates</b> uses ln R from the slope over the samples per rate (the reference script's method); the rate table, rate ratios and the thresholds (in the data's units) are about these rates.</div>`}
     </div>
   </section>`;
 }
@@ -1368,11 +1395,15 @@ function OrderResultsPanel({ act, OR, o, busy }) {
   const { setup, sets } = OR;
   const spec = setup.spec;
   const terms = spec ? spec.terms : [];
-  const hasBind = spec && (spec.binders.length > 0 || spec.deactivators.length > 0);
+  const hasBind = spec && (spec.binders.length > 0 || O.lossList(spec).length > 0);
   const curves = spec && spec.fitTo === "curves";
   const sel = orderSelection(o, sets);
   const cols = 5 + terms.length + (hasBind ? 1 : 0);
   const auto = sets.find((d) => d.res)?.res.intervals[0]?.thresholds;
+  // with many models, show those within ΔBIC 10 of the best, the power law and the one in the plot
+  const [all, setAll] = useState(false);
+  const near = (ds, f) => ds.res.fits.length <= 12 || f.delta <= 10 || f.model === "power" || !!(sel && sel.set === ds.key && sel.model === f.model);
+  const hidden = sets.reduce((a, ds) => a + (ds.res ? ds.res.fits.filter((f) => !near(ds, f)).length : 0), 0);
   return html`<section class="panel">
     <div class="panel-h"><h2>Orders</h2><span class="hint">${curves ? `fitted to the [${spec.rate.species}] curve` : "ln R fitted over every rate"} · ± one standard error</span>${busy ? html`<span class="pill" style=${{ marginLeft: "8px" }}>fitting…</span>` : ""}<span class="spacer"></span>
       <button class="btn small" disabled=${!sets.some((d) => d.res)} onClick=${() => act.save("order_regression.csv", orderResultsCsv(OR))}>order_regression.csv</button>
@@ -1382,7 +1413,7 @@ function OrderResultsPanel({ act, OR, o, busy }) {
       : setup.bad.length ? html`<div class="note bad">Fix the thresholds on the left.</div>`
       : !sets.length ? html`<div class="note">${busy ? "Fitting…" : "Pick at least one data set on the left."}</div>` : html`
       <div class="tablewrap"><table class="orders">
-        <thead><tr><th>Model</th><th class="n">n</th>${terms.map((t) => html`<th class="n">${t.species}</th>`)}${hasBind && html`<th>Catalyst binding / deactivation</th>`}<th class="n">BIC</th><th class="n">ΔBIC</th><th></th></tr></thead>
+        <thead><tr><th>Model</th><th class="n">n</th>${terms.map((t) => html`<th class="n">${t.species}</th>`)}${hasBind && html`<th>Catalyst binding / loss</th>`}<th class="n">BIC</th><th class="n">ΔBIC</th><th></th></tr></thead>
         <tbody>${sets.map((ds) => {
           if (ds.error) return html`<tr class="grp" key=${ds.key}><td colspan=${cols}><b>${ds.name}</b> <span class="muted">${ds.error}</span></td></tr>`;
           const nAll = ds.res.intervals.reduce((a, iv) => a + iv.rows.length, 0);
@@ -1391,13 +1422,13 @@ function OrderResultsPanel({ act, OR, o, busy }) {
             html`<tr class="grp" key=${ds.key + "h"}><td colspan=${cols}><b>${ds.name}</b> <span class="muted small">${ds.res.mode === "curves" ? `${ds.res.fits[0] ? ds.res.fits[0].n : 0} [${spec.rate.species}] points` : `${ds.res.used.length} of ${nAll} rates used`}${ds.files.length > 1 ? ` · ${ds.files.map((f) => f.name).join(", ")}` : ""}</span></td></tr>`,
             rr && html`<tr key=${ds.key + "rr"} class="rr"><td title="ln(R after / R before) = Σ n ln(Y after / Y before) at each addition">Rate ratio <span class="muted small">· ${plural(rr.nEq, "addition")}${rr.nEq > terms.length && rr.solved ? ", least squares" : ""}</span></td><td class="n"></td>
               ${rr.solved ? html`${rr.orders.map((v) => html`<td class="n">${pm(v)}</td>`)}${hasBind && html`<td></td>`}<td></td><td></td><td></td>` : html`<td colspan=${cols - 2} class="muted">${rr.problem}</td>`}</tr>`,
-            ...ds.res.fits.map((f) => {
+            ...ds.res.fits.filter((f) => all || near(ds, f)).map((f) => {
               const on = sel && sel.set === ds.key && sel.model === f.model;
               return html`<tr key=${ds.key + f.model} class=${"pick" + (on ? " best" : "")} onClick=${() => act.setOrders({ sel: { set: ds.key, model: f.model } })} title="Show this fit in the plot">
-                <td>${O.modelLabel(modelOf(ds, f), spec.binders)}</td><td class="n">${f.n}</td>
+                <td class="mname">${O.modelLabel(modelOf(ds, f), spec.binders)}</td><td class="n">${f.n}</td>
                 ${!Number.isFinite(f.bic) ? html`<td colspan=${cols - 2} class="muted">${f.problem}</td>` : html`
                 ${f.orders.map((v, j) => html`<td class="n" title=${f.dropped.includes(j) ? "constant in these data: not separable from k" : ""}>${f.dropped.includes(j) ? "n/a" : pm(v, f.se[j])}</td>`)}
-                ${hasBind && html`<td class="mono small bindcell">${bindText(f, spec.binders, spec.deactivators).split(" · ").filter(Boolean).map((x, i) => html`${i ? html`<br/>` : ""}${x}`)}</td>`}
+                ${hasBind && html`<td class="mono small bindcell">${bindText(f, spec).split(" · ").filter(Boolean).map((x, i) => html`${i ? html`<br/>` : ""}${x}`)}</td>`}
                 <td class="n">${f.bic.toFixed(1)}</td><td class="n">${f.delta.toFixed(1)}</td>
                 <td>${f.delta === 0 ? html`<span class="pill good">lowest BIC</span>` : ""}${f.problem ? html` <span class="pill warn" title=${f.problem}>check</span>` : ""}</td>`}
               </tr>`;
@@ -1405,7 +1436,8 @@ function OrderResultsPanel({ act, OR, o, busy }) {
           ];
         })}</tbody>
       </table></div>
-      <div class="small muted">${curves ? `Each model's rate law is integrated between samples and fitted to the measured [${spec.rate.species}] (each stretch between additions from its own fitted starting value); n = points, SSE in concentration units.` : "Each rate (between samples, not across an addition) is one equation ln R = ln k + Σ n ln[Y] − ln(1 + Σ K[X])."} BIC = n ln(SSE/n) + p ln n, p counting k${curves ? " and the starting values" : ""}: compare models within a data set; lower wins, ΔBIC over 6 is strong evidence. kd → 0: no sign of deactivation. K → 0: no sign of binding; K → ∞: the catalyst is bound throughout, so only ratios of K's are determined. n/a: the concentration is constant in that data set, so its order can't be separated from k. Rate ratio: the rate just before and just after each addition, ln(R₂/R₁) = Σ n ln(Y₂/Y₁), without the other rates and without errors.${auto ? ` Min rate used: ${fmt(auto.minRate, 3)}${auto.auto.rate ? " (auto, first file)" : ""}.` : ""}</div>`}
+      ${hidden > 0 && html`<div><button class="btn small" onClick=${() => setAll(!all)}>${all ? "Show only the close models" : `Show ${hidden} more models (ΔBIC over 10)`}</button></div>`}
+      <div class="small muted">${curves ? `Each model's rate law is integrated between samples and fitted to the measured [${spec.rate.species}] (each stretch between additions from its own fitted starting value); n = points, SSE in concentration units.` : "Each rate (between samples, not across an addition) is one equation ln R = ln k + Σ n ln[Y] − ln(1 + Σ K[X])."} BIC = n ln(SSE/n) + p ln n, p counting k${curves ? " and the starting values" : ""}: compare models within a data set; lower wins, ΔBIC over 6 is strong evidence. kd → 0: no sign of catalyst loss. Krev → 0: no sign that it is reversed. K → 0: no sign of binding; K → ∞: the catalyst is bound throughout, so only ratios of K's are determined. n/a: the concentration is constant in that data set, so its order can't be separated from k. Rate ratio: the rate just before and just after each addition, ln(R₂/R₁) = Σ n ln(Y₂/Y₁), without the other rates and without errors.${auto ? ` Min rate used: ${fmt(auto.minRate, 3)}${auto.auto.rate ? " (auto, first file)" : ""}.` : ""}</div>`}
     </div>
   </section>`;
 }

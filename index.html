@@ -105,7 +105,7 @@ main { max-width: 1480px; margin: 0 auto; padding-block: 16px 48px; padding-left
 .col { display: grid; gap: 16px; min-width: 0; }
 .bench.model { grid-template-columns: minmax(0, 1fr) minmax(320px, 440px); }
 .bench.results { grid-template-columns: minmax(260px, 330px) minmax(0, 1fr); }
-.bench.orders { grid-template-columns: minmax(320px, 400px) minmax(0, 1fr); }
+.bench.orders { grid-template-columns: minmax(320px, 430px) minmax(0, 1fr); }
 @media (max-width: 920px) { .bench, .bench.wide-left, .bench.model, .bench.results, .bench.orders { grid-template-columns: minmax(0, 1fr); } }
 .panel { background: var(--surface); border: 1px solid var(--rule); border-radius: 10px; min-width: 0; }
 .panel-h { display: flex; align-items: center; gap: 10px; padding: 12px 14px 10px; border-bottom: 1px solid var(--rule); flex-wrap: wrap; }
@@ -182,6 +182,11 @@ table.roles td:nth-child(n+3) { text-align: center; }
 .small-input { min-height: 28px; padding: 3px 6px; font-size: 12.5px; min-width: 96px; }
 .cb { width: 16px; height: 16px; accent-color: var(--accent); }
 td.bindcell { white-space: normal; min-width: 150px; line-height: 1.5; }
+table.orders td.mname { white-space: normal; min-width: 150px; }
+table.orders td, table.orders th { padding-left: 8px; padding-right: 8px; }
+table.orders td.bindcell { white-space: nowrap; }
+table.roles th, table.roles td { padding-left: 6px; padding-right: 6px; }
+table.roles .small-input { padding-left: 4px; padding-right: 2px; width: auto; max-width: 100px; }
 
 /* reaction editor */
 .rx { display: grid; grid-template-columns: 22px minmax(0, 1fr) 86px 86px 28px; gap: 6px; align-items: center; }

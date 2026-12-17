@@ -50,9 +50,7 @@ ways (**Fit to**):
 Settings and output:
 - **Rate law panel**: the species the rate is taken from (formed or consumed) and, for every species, whether it gets
   an order, whether it may **bind the catalyst** (product inhibition, a substrate that saturates the catalyst, an
-  additive: fast and reversible), whether it may **deactivate the catalyst** (slow or irreversible binding,
-  decomposition: the active catalyst decays as d[cat]/dt = −kd[X][cat] and replaces the catalyst term, so the loss
-  grows with exposure), and whether its concentration is *measured* (mean of the samples) or *charged* (first-row
+  additive: fast and reversible), its part in **losing the catalyst** (below), and whether its concentration is *measured* (mean of the samples) or *charged* (first-row
   value, e.g. the catalyst loading, carried through every addition's dilution and added amount, the same arithmetic
   as the model's events). Defaults: rate from the product, orders in the species present at the start and the catalyst (charged),
   the product may bind the catalyst.
@@ -66,6 +64,18 @@ Settings and output:
   contains, so it fits at least as well as they do; the fits run in a Web Worker.
   BIC = n ln(SSE/n) + p ln n compares the models within a data set; all models of a data set use the same points
   (curve: the measured concentrations, p counting k and the starting values; rates: the rates).
+- **Catalyst loss**: the active catalyst decays over the run and replaces the catalyst term. Each way is its own model:
+  - a species *causes it* (slow or irreversible binding, decomposition): d[cat]/dt = −kd[X][cat];
+  - the catalyst is lost *on its own* (the checkbox): −kd[cat];
+  - a species *competes* with it: the loss is from the intermediate that the species turns over. In cat + E → cat1,
+    cat1 + A → cat + P, cat1 → cat′ + L → dead, the rate is k₂[cat1][A], so the loss k₃[cat1] is κ R/[A] with
+    κ = k₃/k₂ (concentration units): no more constants than first-order loss, and no mechanism fit;
+  - a species *reverses it* (free ligand brings cat′ back before it dies): the loss is divided by 1 + Krev[L], with
+    Krev = k₋₃/k₄. If L is charged rather than measured, the ligand the catalyst has released (one per catalyst lost)
+    is added. Krev needs runs, or an addition, with different amounts of L; it assumes cat′ is short-lived.
+  The last two need *Fit to: the curve*. A small ΔBIC between ways of losing the catalyst means the data can't tell
+  them apart, even when loss itself is certain: runs with a large excess of each substrate do.
+- **Nearly equal catalyst loadings** (charged, runs without additions, within 5%) count as constant.
 - **Samples per rate** (rates, rate table and rate ratios): 2 = consecutive samples (finite differences); 3–7 = the
   slope of a straight line through that many samples, for noisy data.
 - **Thresholds**: rates and concentrations at or below them are left out. Empty = automatic, relative to each file
