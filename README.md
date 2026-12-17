@@ -99,11 +99,13 @@ separation that would **survive the rival mechanisms refitting their own constan
 - **What it may vary**: starting concentrations (including catalyst loading), re-addition times, amounts and volumes,
   how long the run goes on, how many time points and where they sit, and which species are followed. Type a range and
   it is searched (Latin hypercube over the ranges); leave a single value and it is held fixed.
-- **Anything any mechanism contains can be charged**, whether or not the base experiments had a column for it and
-  whether or not every candidate mechanism knows about it. Charging a species a mechanism does not contain is that
-  mechanism's prediction that it is a spectator, which is often the whole experiment — adding free ligand against a
-  mechanism in which ligand plays no part. The Conditions panel marks such species with the mechanisms that have them.
-  Only species every mechanism shares can be *followed*, since the others have nothing to predict for them.
+- **Anything can be charged into the reactor**, whether or not the base experiments had a column for it and whether or
+  not every candidate mechanism knows about it. Charging a species a mechanism does not contain is that mechanism's
+  prediction that it is a spectator, which is often the whole experiment — adding free ligand against a mechanism in
+  which ligand plays no part. The Conditions panel lists every species of every selected mechanism and every column of
+  the loaded runs, marks which mechanisms have each, and has a box to name one that is in neither (a species in no
+  mechanism is marked as such, since charging it changes nothing until a mechanism uses it). Only species every
+  mechanism shares can be *followed*, since the others have nothing to predict for them.
 - **Separation.** For mechanisms a and b, Λ = Σ ((y_a − y_b)/σ)² over the measured species and sampling times: the
   squared distance between their predicted curves, in units of the measurement noise. σ comes from the noise percentage,
   taken as a percentage of the largest value each species reaches, so Λ is unit-free. Λ adds up over experiments.

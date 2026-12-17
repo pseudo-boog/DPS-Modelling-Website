@@ -1599,7 +1599,7 @@ const DESIGN_DEFAULTS = {
   vary: null, tEndLo: "", tEndHi: "", adds: [],
   measure: null, measureMode: "best",
   noisePct: "2", nPoints: "12", placement: "optimized",
-  nExp: 3, allowRepeat: true,
+  nExp: 3, allowRepeat: true, extra: [], newSpecies: "",
   nCandidates: "150", nDraws: "12", nRobust: "24", nVerify: "2",
   rank: "robust", anchor: true, seed: "1", sel: 0, setSize: null, showAll: false,
 };
@@ -1618,7 +1618,12 @@ const designFitted = (S) => sortedMechs(S).filter((m) => S.fits[m.name] && S.fit
  */
 function designSpecies(S, mechs) {
   const seen = [];
-  for (const m of mechs) for (const sp of speciesOrder(m)) if (!seen.includes(sp)) seen.push(sp);
+  const add = (sp) => { if (sp && !seen.includes(sp)) seen.push(sp); };
+  for (const m of mechs) for (const sp of speciesOrder(m)) add(sp);
+  // columns of the loaded runs, so a species the data tracks is offered even before a mechanism
+  // that uses it is written
+  for (const f of S.files) for (const c of f.table.columns) if (c !== "time" && !isEventCol(c)) add(c);
+  for (const sp of S.design.extra || []) add(sp);
   return seen;
 }
 /** Species every selected mechanism has, so the mechanisms can actually be compared on them. */
@@ -1830,8 +1835,11 @@ function DesignConditionPanel({ S, act, built }) {
       <div class="tablewrap"><table class="roles">
         <thead><tr><th>Species</th><th>Start</th><th class="cbh">Vary</th><th>Low</th><th>High</th><th class="cbh">log</th></tr></thead>
         <tbody>${species.map((s) => { const v = vary[s] || {}; const only = mechsWith(built.mechs, s); return html`<tr key=${s}>
-          <td class="mono">${s}${only.length && only.length < built.mechs.length
-            ? html`<span class="hint" title=${`a spectator to the other mechanisms: ${built.mechs.filter((m) => !only.includes(m.name)).map((m) => m.name).join(", ")}`}> · ${only.join(", ")} only</span>` : ""}</td>
+          <td class="mono">${s}${!only.length
+            ? html`<span class="hint" style=${{ color: "var(--warn)" }} title="No selected mechanism has a reaction with this species, so charging it changes nothing. Add it to a mechanism on the Model tab."> · in no mechanism</span>`
+            : only.length < built.mechs.length
+            ? html`<span class="hint" title=${`a spectator to the other mechanisms: ${built.mechs.filter((m) => !only.includes(m.name)).map((m) => m.name).join(", ")}`}> · ${only.join(", ")} only</span>` : ""}
+            ${(d.extra || []).includes(s) && html`<button class="btn ghost small" style=${{ padding: "0 4px", minHeight: "18px" }} aria-label=${"Remove " + s} onClick=${() => act.setDesign({ extra: d.extra.filter((x) => x !== s) })}>✕</button>`}</td>
           <td><input class="input mono small-input" inputmode="decimal" value=${y0[s] ?? "0"} onInput=${(e) => setY0(s, e.target.value)} aria-label=${"Start " + s} /></td>
           <td><input type="checkbox" checked=${!!v.on} onChange=${() => setVary(s, { on: !v.on, lo: v.lo || y0[s], hi: v.hi || String(sig6(num(y0[s], 1) * 4 || 1)) })} aria-label=${"Vary " + s} /></td>
           <td><input class="input mono small-input" inputmode="decimal" disabled=${!v.on} value=${v.lo || ""} onInput=${(e) => setVary(s, { lo: e.target.value })} aria-label=${"Low " + s} /></td>
@@ -1846,6 +1854,15 @@ function DesignConditionPanel({ S, act, built }) {
           <input class="input mono" inputmode="decimal" placeholder="same" value=${d.tEndHi} onInput=${(e) => act.setDesign({ tEndHi: e.target.value })} aria-label="Longest run" /></label>
         <span class="hint" style=${{ flex: "1 1 120px" }}>in the time units of your data; leave the second box empty for a fixed length</span>
       </div>
+      <div class="row">
+        <label class="field" style=${{ flex: "1 1 160px" }}><span>Charge another species</span>
+          <input class="input mono" placeholder="e.g. L" value=${d.newSpecies || ""}
+            onInput=${(e) => act.setDesign({ newSpecies: e.target.value })}
+            onKeyDown=${(e) => { if (e.key === "Enter") { e.preventDefault(); const n = String(d.newSpecies || "").trim(); if (n && !built.species.includes(n)) act.setDesign({ extra: [...(d.extra || []), n], newSpecies: "" }); } }} /></label>
+        <button class="btn small" disabled=${!String(d.newSpecies || "").trim() || built.species.includes(String(d.newSpecies || "").trim())}
+          onClick=${() => { const n = String(d.newSpecies || "").trim(); act.setDesign({ extra: [...(d.extra || []), n], newSpecies: "" }); }}>Add</button>
+      </div>
+      <p class="hint">Anything any selected mechanism contains is listed already, as are the columns of your loaded runs. Add a name here for a species that is in neither — free ligand, an additive — then write it into a mechanism on the Model tab so it has somewhere to act.</p>
     </div>
   </section>`;
 }
