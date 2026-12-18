@@ -1942,7 +1942,7 @@ function DesignTablePanel({ S, act, built }) {
 
 const SWEEP_DEFAULTS = {
   axes: null, compare: null, nTime: "60", metric: "max", scaleMode: "pct", pair: "best",
-  xi: 0, yi: 1, at: {}, sel: null, top: 10,
+  xi: 0, yi: 1, at: {}, sel: null, top: 10, showTop: 100, recipePct: 5,
 };
 /** Species every selected mechanism has: the gap can only be measured on these. */
 const commonSpecies = (mechs) =>
@@ -2084,6 +2084,220 @@ function SweepSetupPanel({ S, act, built, SW }) {
   </section>`;
 }
 
+// ---- sweep views, drawn as SVG ------------------------------------------------------------
+// The vendored Plotly build is the basic one (scatter, bar, pie), so grids and parallel axes are
+// drawn here. That also buys click-to-pick on a cell, which Plotly's wrapper did not give.
+
+const VIRIDIS = [[68, 1, 84], [72, 40, 120], [62, 74, 137], [49, 104, 142], [38, 130, 142],
+  [31, 158, 137], [53, 183, 121], [109, 205, 89], [180, 222, 44], [253, 231, 37]];
+/** Perceptually even colour scale, 0 → 1; safe in the usual colour-vision deficiencies. */
+function viridis(u) {
+  if (!Number.isFinite(u)) return "var(--muted)";
+  const t = Math.max(0, Math.min(1, u)) * (VIRIDIS.length - 1);
+  const i = Math.min(VIRIDIS.length - 2, Math.floor(t)), f = t - i;
+  const a = VIRIDIS[i], b = VIRIDIS[i + 1];
+  return `rgb(${Math.round(a[0] + f * (b[0] - a[0]))},${Math.round(a[1] + f * (b[1] - a[1]))},${Math.round(a[2] + f * (b[2] - a[2]))})`;
+}
+const niceTick = (v) => (Math.abs(v) >= 1000 || (Math.abs(v) < 0.001 && v !== 0) ? v.toExponential(1) : String(Number(v.toPrecision(3))));
+
+/**
+ * A grid of cells coloured by value. `z[row][col]`, row = y value, col = x value.
+ * Compact mode drops the axes, for small multiples.
+ */
+function HeatGrid({ x, y, z, zmin, zmax, width = 320, height = 260, xlabel, ylabel, onPick, sel, compact = false }) {
+  const padL = compact ? 2 : 54, padB = compact ? 2 : 40, padT = compact ? 2 : 6, padR = compact ? 2 : 6;
+  const w = Math.max(10, width - padL - padR), h = Math.max(10, height - padT - padB);
+  const cw = w / x.length, ch = h / y.length;
+  const span = zmax - zmin || 1;
+  const cells = [];
+  for (let r = 0; r < y.length; r++) {
+    for (let c = 0; c < x.length; c++) {
+      const v = z[r][c];
+      const on = sel && sel.r === r && sel.c === c;
+      cells.push(html`<rect key=${r + "_" + c} x=${padL + c * cw} y=${padT + (y.length - 1 - r) * ch}
+        width=${cw + 0.5} height=${ch + 0.5} fill=${v == null ? "var(--rule)" : viridis((v - zmin) / span)}
+        stroke=${on ? "var(--ink)" : "none"} stroke-width=${on ? 1.5 : 0}
+        style=${onPick ? { cursor: "pointer" } : null}
+        onClick=${onPick ? () => onPick(r, c) : null}>
+        <title>${xlabel || "x"} ${niceTick(x[c])}, ${ylabel || "y"} ${niceTick(y[r])}: ${v == null ? "failed" : niceTick(v)}</title>
+      </rect>`);
+    }
+  }
+  const ticks = (vals, n) => {
+    const step = Math.max(1, Math.round(vals.length / n));
+    const out = [];
+    for (let i = 0; i < vals.length; i += step) out.push(i);
+    if (out[out.length - 1] !== vals.length - 1) out.push(vals.length - 1);
+    return out;
+  };
+  return html`<svg viewBox=${`0 0 ${width} ${height}`} width="100%" height=${height} role="img"
+      aria-label=${`${ylabel || "y"} against ${xlabel || "x"}, coloured by the gap between the mechanisms`}>
+    ${cells}
+    ${!compact && ticks(x, 6).map((i) => html`<text key=${"xt" + i} x=${padL + (i + 0.5) * cw} y=${height - padB + 14}
+      text-anchor="middle" font-size="10" fill="var(--muted)">${niceTick(x[i])}</text>`)}
+    ${!compact && ticks(y, 6).map((i) => html`<text key=${"yt" + i} x=${padL - 6} y=${padT + (y.length - 0.5 - i) * ch + 3}
+      text-anchor="end" font-size="10" fill="var(--muted)">${niceTick(y[i])}</text>`)}
+    ${!compact && html`<text x=${padL + w / 2} y=${height - 4} text-anchor="middle" font-size="11" fill="var(--ink)">${xlabel} (M)</text>`}
+    ${!compact && html`<text x=12 y=${padT + h / 2} text-anchor="middle" font-size="11" fill="var(--ink)"
+      transform=${`rotate(-90 12 ${padT + h / 2})`}>${ylabel} (M)</text>`}
+  </svg>`;
+}
+
+/** The colour key for the grids. */
+function ColourKey({ zmin, zmax, unit }) {
+  const stops = Array.from({ length: 24 }, (_, i) => i / 23);
+  return html`<div class="row" style=${{ alignItems: "center", gap: "6px" }}>
+    <span class="hint">${niceTick(zmin)}${unit}</span>
+    <svg width="150" height="12" role="img" aria-label="colour key, low to high gap">
+      ${stops.map((u, i) => html`<rect key=${i} x=${i * (150 / 24)} y="0" width=${150 / 24 + 0.5} height="12" fill=${viridis(u)} />`)}
+    </svg>
+    <span class="hint">${niceTick(zmax)}${unit} — brighter is further apart</span>
+  </div>`;
+}
+
+/**
+ * Small multiples: two species on the inner axes of each little grid, two more stepping across the
+ * columns and rows. This is the hypercube laid flat - every point is on screen, nothing averaged.
+ */
+function SweepHyperPanel({ res, values, sw, setSw, unit }) {
+  const nAx = res.axes.length;
+  if (nAx < 3) return null;
+  const xi = Math.min(sw.xi, nAx - 1);
+  const yi = sw.yi === xi ? (xi + 1) % nAx : Math.min(sw.yi, nAx - 1);
+  const outer = res.axes.map((a, i) => i).filter((i) => i !== xi && i !== yi);
+  const colAx = outer[0], rowAx = outer.length > 1 ? outer[1] : -1;
+  const fin = [];
+  for (const v of values) if (Number.isFinite(v)) fin.push(v);
+  const zmin = fin.length ? Math.min(...fin) : 0, zmax = fin.length ? Math.max(...fin) : 1;
+  // keep the panel grid readable
+  const pick = (ax, max) => {
+    const vals = res.axes[ax].values;
+    const step = Math.max(1, Math.ceil(vals.length / max));
+    const out = [];
+    for (let i = 0; i < vals.length; i += step) out.push(i);
+    return out;
+  };
+  const cols = pick(colAx, 6);
+  const rows = rowAx >= 0 ? pick(rowAx, 5) : [0];
+  const size = Math.max(54, Math.min(110, Math.round(620 / Math.max(cols.length, 1)) - 10));
+  return html`<div>
+    <h3 style=${{ margin: "14px 0 4px", fontSize: "0.95rem" }}>Every slice at once</h3>
+    <p class="hint">Each little grid is ${res.axes[yi].species} (up) against ${res.axes[xi].species} (across).
+      Panels step through ${res.axes[colAx].species}${rowAx >= 0 ? ` and ${res.axes[rowAx].species}` : ""}.</p>
+    <div style=${{ overflowX: "auto" }}>
+      <table style=${{ borderCollapse: "collapse" }}><tbody>
+        ${rows.map((ri) => html`<tr key=${ri}>
+          ${rowAx >= 0 ? html`<td class="hint mono" style=${{ paddingRight: "6px", whiteSpace: "nowrap" }}>
+            ${res.axes[rowAx].species} ${niceTick(res.axes[rowAx].values[ri])}</td>` : null}
+          ${cols.map((ci) => {
+            const at = { [colAx]: ci };
+            if (rowAx >= 0) at[rowAx] = ri;
+            const sl = W.sliceGrid(res, values, xi, yi, at);
+            return html`<td key=${ci} style=${{ padding: "2px" }}>
+              <${HeatGrid} x=${sl.x} y=${sl.y} z=${sl.z} zmin=${zmin} zmax=${zmax}
+                width=${size} height=${size} compact=${true} xlabel=${res.axes[xi].species} ylabel=${res.axes[yi].species} />
+            </td>`;
+          })}
+        </tr>`)}
+        <tr><td></td>${cols.map((ci) => html`<td key=${ci} class="hint mono" style=${{ textAlign: "center" }}>
+          ${niceTick(res.axes[colAx].values[ci])}</td>`)}</tr>
+        <tr><td></td><td colspan=${cols.length} class="hint" style=${{ textAlign: "center" }}>${res.axes[colAx].species} (M)</td></tr>
+      </tbody></table>
+    </div>
+  </div>`;
+}
+
+/**
+ * Parallel coordinates: one line per run across the species axes, ending at the gap it gave.
+ * The only view that takes any number of species at once, and the one that shows which
+ * combinations - not just which values - do the work.
+ */
+function SweepParallelPanel({ res, values, unit, showTop, setShowTop }) {
+  const axes = res.axes;
+  const n = res.n;
+  const fin = [];
+  for (const v of values) if (Number.isFinite(v)) fin.push(v);
+  if (!fin.length) return null;
+  const zmin = Math.min(...fin), zmax = Math.max(...fin), span = zmax - zmin || 1;
+  const cut = zmin + (1 - showTop / 100) * span;
+
+  const idx = [];
+  for (let i = 0; i < n; i++) if (Number.isFinite(values[i]) && values[i] >= cut) idx.push(i);
+  idx.sort((a, b) => values[a] - values[b]);          // the best drawn last, on top
+  const MAX = 1200;
+  const drawn = idx.length <= MAX ? idx : idx.filter((_, k) => k % Math.ceil(idx.length / MAX) === 0);
+
+  const W_ = 660, H = 300, padT = 16, padB = 34, padL = 40, padR = 58;
+  const cols = [...axes.map((a) => ({ name: a.species, lo: a.values[0], hi: a.values[a.values.length - 1] })),
+    { name: "gap", lo: zmin, hi: zmax }];
+  const xOf = (k) => padL + (k * (W_ - padL - padR)) / (cols.length - 1);
+  const yOf = (c, v) => padT + (H - padT - padB) * (1 - (v - c.lo) / ((c.hi - c.lo) || 1));
+  const paths = drawn.map((i) => {
+    const pt = W.pointAt(axes, i);
+    const d = cols.map((c, k) => `${k ? "L" : "M"}${xOf(k).toFixed(1)},${yOf(c, k < axes.length ? pt[c.name] : values[i]).toFixed(1)}`).join("");
+    return html`<path key=${i} d=${d} fill="none" stroke=${viridis((values[i] - zmin) / span)}
+      stroke-width=${0.9} opacity=${0.55} />`;
+  });
+  return html`<div>
+    <h3 style=${{ margin: "14px 0 4px", fontSize: "0.95rem" }}>Every run as a line</h3>
+    <div class="row">
+      <label class="field" style=${{ flex: "1 1 220px" }}><span>show the top ${showTop}% of runs (${drawn.length.toLocaleString()} drawn of ${idx.length.toLocaleString()})</span>
+        <input type="range" min="1" max="100" step="1" value=${showTop} onInput=${(e) => setShowTop(Number(e.target.value))} /></label>
+    </div>
+    <svg viewBox=${`0 0 ${W_} ${H}`} width="100%" height=${H} role="img"
+      aria-label="each run as a line across the species axes, ending at the gap it produced">
+      ${paths}
+      ${cols.map((c, k) => html`<g key=${c.name}>
+        <line x1=${xOf(k)} y1=${padT} x2=${xOf(k)} y2=${H - padB} stroke="var(--ink)" stroke-width="1" />
+        <text x=${xOf(k)} y=${H - padB + 16} text-anchor="middle" font-size="11" fill="var(--ink)">${c.name}</text>
+        <text x=${xOf(k)} y=${padT - 4} text-anchor="middle" font-size="9" fill="var(--muted)">${niceTick(c.hi)}</text>
+        <text x=${xOf(k)} y=${H - padB + 28} text-anchor="middle" font-size="9" fill="var(--muted)">${niceTick(c.lo)}</text>
+      </g>`)}
+    </svg>
+    <p class="hint">Each line is one run, crossing its value for every species and finishing at the gap it gave.
+      Lines that stay together down one axis mean that species is pinned; lines that fan out mean it is free.
+      Drag the slider down to keep only the best runs and read off what they have in common.</p>
+  </div>`;
+}
+
+/** What the best runs have in common, as a recipe rather than a picture. */
+function SweepRecipePanel({ res, values, unit, topPct }) {
+  const fin = [];
+  for (const v of values) if (Number.isFinite(v)) fin.push(v);
+  if (fin.length < 4) return null;
+  const sorted = [...fin].sort((a, b) => b - a);
+  const cut = sorted[Math.max(0, Math.min(sorted.length - 1, Math.floor((topPct / 100) * sorted.length)))];
+  const keep = [];
+  for (let i = 0; i < res.n; i++) if (Number.isFinite(values[i]) && values[i] >= cut) keep.push(i);
+  if (!keep.length) return null;
+  const rows = res.axes.map((a, k) => {
+    let lo = Infinity, hi = -Infinity;
+    for (const i of keep) {
+      const v = W.pointAt(res.axes, i)[a.species];
+      if (v < lo) lo = v;
+      if (v > hi) hi = v;
+    }
+    const full = a.values[a.values.length - 1] - a.values[0];
+    const frac = full > 0 ? (hi - lo) / full : 1;
+    return { species: a.species, lo, hi, frac, full: [a.values[0], a.values[a.values.length - 1]] };
+  });
+  return html`<div>
+    <h3 style=${{ margin: "14px 0 4px", fontSize: "0.95rem" }}>What the best runs have in common</h3>
+    <div class="tablewrap"><table>
+      <thead><tr><th>Species</th><th class="n">range you swept</th><th class="n">range among the best ${topPct}%</th><th>how pinned</th></tr></thead>
+      <tbody>${rows.sort((a, b) => a.frac - b.frac).map((r) => html`<tr key=${r.species}>
+        <td class="mono">${r.species}</td>
+        <td class="n mono">${niceTick(r.full[0])} – ${niceTick(r.full[1])}</td>
+        <td class="n mono">${niceTick(r.lo)} – ${niceTick(r.hi)}</td>
+        <td>${r.frac < 0.25 ? html`<b>matters: hold it here</b>` : r.frac < 0.7 ? "some effect" : html`<span class="hint">anything works</span>`}</td>
+      </tr>`)}</tbody>
+    </table></div>
+    <p class="hint">Of the ${keep.length.toLocaleString()} runs in the best ${topPct}% (gap at or above ${niceTick(cut)}${unit}),
+      the values each species took. A narrow range means that species has to be set carefully; a full-width one means it is free,
+      so pick whatever is cheapest or easiest to run.</p>
+  </div>`;
+}
+
 /** Heatmap, marginal profiles and the best conditions, all from one finished sweep. */
 function SweepResultPanel({ S, act, built, SW }) {
   const res = SW.res && SW.res.axes && SW.res.axes.length ? SW.res : null;
@@ -2106,17 +2320,34 @@ function SweepResultPanel({ S, act, built, SW }) {
   const yi = nAx > 1 ? Math.min(sw.yi === xi ? (xi + 1) % nAx : sw.yi, nAx - 1) : -1;
   const failed = res.failed.reduce((a, b) => a + b, 0);
 
+  const finAll = [];
+  for (const v of values) if (Number.isFinite(v)) finAll.push(v);
+  const bestOne = W.topPoints(res, values, 1);
+  const sel = sw.sel != null ? sw.sel : (bestOne[0] && bestOne[0].index);
+  const zmin = finAll.length ? Math.min(...finAll) : 0, zmax = finAll.length ? Math.max(...finAll) : 1;
   const charts = [];
   if (nAx >= 2) {
     const sl = W.sliceGrid(res, values, xi, yi, sw.at || {});
-    charts.push(html`<${Plot} key="heat"
-      traces=${[{ type: "heatmap", x: sl.x, y: sl.y, z: sl.z, colorscale: "Viridis", colorbar: { title: { text: `gap (${unit})`, side: "right" }, thickness: 12 },
-        hovertemplate: `${res.axes[xi].species} %{x:.4g}<br>${res.axes[yi].species} %{y:.4g}<br>gap %{z:.3g}${unit}<extra></extra>` }]}
-      layout=${{ margin: { l: 62, r: 10, t: 10, b: 46 }, height: 330,
-        xaxis: { title: { text: `${res.axes[xi].species} (M)` }, gridcolor: t.grid },
-        yaxis: { title: { text: `${res.axes[yi].species} (M)` }, gridcolor: t.grid },
-        paper_bgcolor: "rgba(0,0,0,0)", plot_bgcolor: "rgba(0,0,0,0)", font: { color: t.ink } }}
-      label=${`Gap between the mechanisms across ${res.axes[xi].species} and ${res.axes[yi].species}`} />`);
+    const strides = [];
+    { let st = 1; for (let k = res.axes.length - 1; k >= 0; k--) { strides[k] = st; st *= res.axes[k].values.length; } }
+    const pick = (r, c) => {
+      let idx = 0;
+      for (let k = 0; k < res.axes.length; k++) {
+        const j = k === xi ? c : k === yi ? r : Math.min(res.axes[k].values.length - 1, Math.max(0, (sw.at || {})[k] || 0));
+        idx += j * strides[k];
+      }
+      setSw({ sel: idx });
+    };
+    const selRC = sel != null ? (() => {
+      let rest = sel, pos = {};
+      for (let k = res.axes.length - 1; k >= 0; k--) { pos[k] = rest % res.axes[k].values.length; rest = Math.floor(rest / res.axes[k].values.length); }
+      return { r: pos[yi], c: pos[xi] };
+    })() : null;
+    charts.push(html`<div key="heat">
+      <${HeatGrid} x=${sl.x} y=${sl.y} z=${sl.z} zmin=${zmin} zmax=${zmax} width=${660} height=${330}
+        xlabel=${res.axes[xi].species} ylabel=${res.axes[yi].species} onPick=${pick} sel=${selRC} />
+      <${ColourKey} zmin=${zmin} zmax=${zmax} unit=${unit} />
+    </div>`);
   } else {
     const a = res.axes[0];
     charts.push(html`<${Plot} key="line"
@@ -2134,7 +2365,6 @@ function SweepResultPanel({ S, act, built, SW }) {
     hovertemplate: `${m.species} %{customdata:.4g}: best gap %{y:.3g}${unit}<extra></extra>`, customdata: m.values }));
 
   const top = W.topPoints(res, values, sw.top || 10);
-  const sel = sw.sel != null ? sw.sel : (top[0] && top[0].index);
   const selPoint = sel != null ? W.pointAt(res.axes, sel) : null;
   const curveTraces = [];
   if (selPoint) {
@@ -2195,6 +2425,11 @@ function SweepResultPanel({ S, act, built, SW }) {
           legend: { orientation: "h", y: -0.3 }, paper_bgcolor: "rgba(0,0,0,0)", plot_bgcolor: "rgba(0,0,0,0)", font: { color: t.ink } }}
         label="Best separation reachable at each value of each varied species" />
       <p class="hint">For each species, the biggest gap reachable at each of its values with the others free. A flat line means that species does not matter; a steep one means it is the knob worth turning.</p>
+
+      <${SweepHyperPanel} res=${res} values=${values} sw=${sw} setSw=${setSw} unit=${unit} />
+      <${SweepParallelPanel} res=${res} values=${values} unit=${unit}
+        showTop=${sw.showTop || 100} setShowTop=${(v) => setSw({ showTop: v })} />
+      <${SweepRecipePanel} res=${res} values=${values} unit=${unit} topPct=${sw.recipePct || 5} />
 
       <h3 style=${{ margin: "14px 0 4px", fontSize: "0.95rem" }}>Conditions worth running</h3>
       <div class="tablewrap"><table>

@@ -108,14 +108,26 @@ example a 1,000-point grid over three species takes under a second for two mecha
 Each grid point keeps one number: the gap between the mechanisms' predicted curves over the whole time course —
 largest or root-mean-square, as a percentage of the signal or in concentration, on whichever species you pick. With
 more than two mechanisms you can score the pair that differs most, the pair that differs least, or a named pair. The
-per-point gaps are stored, so changing metric, species or pair afterwards costs no simulation. Three views:
+per-point gaps are stored, so changing metric, species or pair afterwards costs no simulation.
 
-- a **heatmap** of two species, with a slider for each other varied species to move through the slices;
+Five views, because no single one reads well past two varied species. All are hand-drawn SVG: the vendored Plotly is
+the basic build (scatter, bar, pie only), and drawing them here also buys click-to-pick on a cell.
+
+- a **grid** of two species, with a slider for each other varied species to step through the slices; click a cell for
+  its curves;
 - a **profile per species**: the biggest gap reachable at each of its values with the others free. A flat line means
-  that species does not matter, a steep one means it is the knob worth turning — this is what keeps a sweep over
-  three or four species readable;
-- a **ranked table** of the best conditions, each openable as its predicted curves, keepable as a listed run, with
-  the whole grid downloadable as CSV.
+  that species does not matter, a steep one means it is the knob worth turning;
+- **every slice at once** — small multiples, two species on the inner axes of each little grid and two more stepping
+  across columns and rows. The hypercube laid flat: every point on screen, nothing averaged;
+- **every run as a line** — parallel coordinates, one polyline per run across the species axes ending at the gap it
+  gave, coloured by that gap, with a slider to keep only the best runs. The only view that takes any number of
+  species at once, and the one that shows which *combinations* do the work rather than which values;
+- **what the best runs have in common** — for the top few percent, the range each species took. A narrow range means
+  it has to be set carefully; a full-width one means it is free, so pick whatever is cheapest to run. The actionable
+  summary when the pictures get hard to read.
+
+Plus a **ranked table** of the best conditions, each openable as its predicted curves, keepable as a listed run, with
+the whole grid downloadable as CSV.
 
 **Anything can be charged**: every species of every selected mechanism, every column of the loaded runs, and anything
 you name in the "Charge another species" box. A species no selected mechanism uses is marked `*` (charging it changes
