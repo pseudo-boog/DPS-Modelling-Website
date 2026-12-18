@@ -7,6 +7,8 @@ Run from the repository root with Node 18 or later:
                                    # and catalyst deactivation on simulated runs
     node test/test_design.mjs      # discriminate.js (separation, the rival refit, sets of experiments, the
                                    # round trip back to the Data tab) against numpy/scipy references
+    node test/test_sweep.mjs       # the grid sweep: axes, the grid walk, the gap per point, the
+                                   # heatmap slice, the per-species profiles
     node test/test_methods.mjs     # every COPASI method (compiled) next to real COPASI results
     node test/test_jsfallback.mjs  # the JavaScript copy of the optimizers gives the same results as the WebAssembly one
     node test/test_ga.mjs [runs gens pop seed]

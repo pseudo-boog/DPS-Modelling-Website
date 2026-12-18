@@ -2,6 +2,7 @@
 import * as E from "./engine.js";
 import * as O from "./orders.js";
 import * as D from "./design.js";
+import * as W from "./sweep.js";
 import { EXAMPLE } from "./example.js";
 import { METHODS, PARAMS, paramDefault, evaluationsPerRun, methodById, loadCopasiModule } from "./copasi.js";
 import { runJob } from "./runner.js";
@@ -1600,6 +1601,7 @@ function OrdersTab({ S, act, tick, OR }) {
 const DESIGN_DEFAULTS = {
   mechOff: [], conds: null, extra: [], newSpecies: "", paste: "", showPaste: false,
   tEnd: "", nPoints: "25", placement: "even", show: null, stack: false,
+  mode: "sweep", sweep: null,
 };
 
 const num = (v, dflt = NaN) => { const t = String(v ?? "").trim(); if (!t) return dflt; const x = Number(t); return Number.isFinite(x) ? x : dflt; };
@@ -1733,7 +1735,8 @@ function DesignCondPanel({ S, act, built }) {
   const d = S.design;
   const { species, conds } = built;
   const set = (list) => act.setDesign({ conds: list });
-  const setCell = (i, s, v) => set(conds.map((c, j) => (j === i ? { ...c, y0: { ...c.y0, [s]: v } } : c)));
+  const edit = (fn) => act.updDesign((dd) => ({ conds: fn(dd.conds || conds) }));
+  const setCell = (i, s, v) => edit((list) => list.map((c, j) => (j === i ? { ...c, y0: { ...c.y0, [s]: v } } : c)));
   const blank = () => Object.fromEntries(species.map((s) => [s, ""]));
   const addRow = () => set([...conds, { name: String(conds.length + 1), y0: { ...(conds[conds.length - 1] || {}).y0 || blank() } }]);
   const applyPaste = () => {
@@ -1757,7 +1760,7 @@ function DesignCondPanel({ S, act, built }) {
         })}<th></th></tr></thead>
         <tbody>${conds.map((c, i) => html`<tr key=${i}>
           <td><input class="input small-input" style=${{ width: "52px" }} value=${c.name} aria-label=${"Name of run " + (i + 1)}
-            onInput=${(e) => set(conds.map((x, j) => (j === i ? { ...x, name: e.target.value } : x)))} /></td>
+            onInput=${(e) => edit((list) => list.map((x, j) => (j === i ? { ...x, name: e.target.value } : x)))} /></td>
           ${species.map((s) => html`<td key=${s}><input class="input mono small-input" inputmode="decimal" value=${c.y0[s] ?? ""}
             aria-label=${`${s} in run ${i + 1}`} onInput=${(e) => setCell(i, s, e.target.value)} /></td>`)}
           <td>${conds.length > 1 && html`<button class="btn ghost small" aria-label=${"Remove run " + (i + 1)} onClick=${() => set(conds.filter((_, j) => j !== i))}>✕</button>`}</td>
@@ -1935,7 +1938,300 @@ function DesignTablePanel({ S, act, built }) {
   </section>`;
 }
 
-function DesignTab({ S, act, tick }) {
+// ---- grid sweep ---------------------------------------------------------------------------
+
+const SWEEP_DEFAULTS = {
+  axes: null, compare: null, nTime: "60", metric: "max", scaleMode: "pct", pair: "best",
+  xi: 0, yi: 1, at: {}, sel: null, top: 10,
+};
+/** Species every selected mechanism has: the gap can only be measured on these. */
+const commonSpecies = (mechs) =>
+  (mechs.length ? mechs[0].problem.species.filter((s) => mechs.every((m) => m.problem.species.includes(s))) : []);
+
+/** The axes as the sweep engine wants them, plus what is held fixed. */
+function buildSweepSpec(S, built) {
+  const d = S.design, sw = { ...SWEEP_DEFAULTS, ...(d.sweep || {}) };
+  const axesCfg = sw.axes || {};
+  const first = built.conds[0] || { y0: {} };
+  const axes = [], fixed = {}, bad = [];
+  for (const s of built.species) {
+    const a = axesCfg[s];
+    if (a && a.on) {
+      const values = W.axisValues(num(a.from, NaN), num(a.to, NaN), num(a.step, NaN));
+      if (!values.length || !Number.isFinite(values[0])) { bad.push(`${s}: give a from, a to and a step`); continue; }
+      if (values.length > 400) { bad.push(`${s}: ${values.length} values is too many for one species — use a bigger step`); continue; }
+      axes.push({ species: s, values });
+    } else {
+      const v = num(first.y0[s], NaN);
+      if (Number.isFinite(v) && v !== 0) fixed[s] = v;
+      else if (Number.isFinite(v)) fixed[s] = 0;
+    }
+  }
+  const common = commonSpecies(built.mechs);
+  const compare = (sw.compare || built.show).filter((s) => common.includes(s));
+  if (!axes.length) bad.push("tick at least one species to vary");
+  if (!compare.length) bad.push("choose a species to measure the gap on (it must be in every mechanism)");
+  const n = axes.length ? W.gridSize(axes) : 0;
+  return { sw, axes, fixed, compare, common, n, bad,
+    spec: { axes, fixed, compare, tEnd: built.tEnd, nTime: Math.max(4, Math.round(num(sw.nTime, 60))), volumeMl: 1 } };
+}
+
+let sweepWorker = null, sweepJob = 0;
+const sweepWaiting = new Map();
+function sweepInWorker(spec, mechs, onProgress) {
+  if (sweepWorker === null) {
+    try {
+      sweepWorker = new Worker(new URL("./sweep-worker.js", import.meta.url), { type: "module" });
+      sweepWorker.onmessage = (e) => {
+        const cb = sweepWaiting.get(e.data.id);
+        if (!cb) return;
+        if (e.data.progress) { cb.onProgress(e.data.progress); return; }
+        sweepWaiting.delete(e.data.id);
+        if (e.data.error) cb.reject(new Error(e.data.error)); else cb.resolve(e.data.result);
+      };
+      sweepWorker.onerror = () => { for (const cb of sweepWaiting.values()) cb.reject(new Error("worker failed")); sweepWaiting.clear(); sweepWorker = false; };
+    } catch { sweepWorker = false; }
+  }
+  if (!sweepWorker) return Promise.reject(new Error("no worker"));
+  const id = ++sweepJob;
+  // the problems carry only plain arrays, so they copy straight across
+  const plain = mechs.map((m) => ({ name: m.name, problem: m.problem, params: Array.from(m.params) }));
+  return new Promise((resolve, reject) => { sweepWaiting.set(id, { resolve, reject, onProgress }); sweepWorker.postMessage({ id, spec, mechs: plain }); });
+}
+
+function useSweep() {
+  const [st, setSt] = useState({ res: null, busy: false, error: null, progress: null });
+  const run = useCallback((spec, mechs) => {
+    setSt({ res: null, busy: true, error: null, progress: { done: 0, total: 1 } });
+    const onProgress = (p) => setSt((s) => (s.busy ? { ...s, progress: p } : s));
+    sweepInWorker(spec, mechs, onProgress)
+      .then((res) => setSt({ res, busy: false, error: null, progress: null }))
+      .catch((e) => {
+        if (e.message === "no worker") {
+          setTimeout(() => {
+            try { setSt({ res: W.runSweep(spec, mechs, onProgress), busy: false, error: null, progress: null }); }
+            catch (err) { setSt({ res: null, busy: false, error: err.message, progress: null }); }
+          }, 30);
+        } else setSt({ res: null, busy: false, error: e.message, progress: null });
+      });
+  }, []);
+  const stop = useCallback(() => {
+    if (sweepWorker) { try { sweepWorker.postMessage({ cancel: true }); } catch { /* gone */ } }
+    setSt((s) => ({ ...s, busy: false, progress: null }));
+  }, []);
+  return { ...st, run, stop };
+}
+
+function SweepSetupPanel({ S, act, built, SW }) {
+  const d = S.design;
+  const b = buildSweepSpec(S, built);
+  const sw = b.sw;
+  const setSw = (patch) => act.updDesign((dd) => ({ sweep: { ...SWEEP_DEFAULTS, ...(dd.sweep || {}), ...patch } }));
+  const setAxis = (s, patch) => act.updDesign((dd) => {
+    const cur = { ...SWEEP_DEFAULTS, ...(dd.sweep || {}) };
+    const axes = { ...(cur.axes || {}) };
+    axes[s] = { on: false, from: "", to: "", step: "", ...axes[s], ...patch };
+    return { sweep: { ...cur, axes } };
+  });
+  const first = built.conds[0] || { y0: {} };
+  const perPoint = SW.res && SW.res.ms ? SW.res.ms / Math.max(1, SW.res.done) : 1.2 * Math.max(1, built.mechs.length);
+  const eta = b.n * perPoint;
+  const etaText = eta < 1500 ? "under a second" : eta < 90000 ? `about ${Math.round(eta / 1000)} s` : `about ${Math.round(eta / 60000)} min`;
+  return html`<section class="panel">
+    <div class="panel-h"><h2>Sweep</h2>
+      <span class=${"pill " + (b.n > 200000 ? "warn" : "")}>${b.n ? `${b.n.toLocaleString()} runs` : "no grid yet"}</span></div>
+    <div class="panel-b">
+      <div class="tablewrap"><table class="roles">
+        <thead><tr><th>Species</th><th class="cbh">Vary</th><th>From</th><th>To</th><th>Step</th><th class="n">Values</th><th>Held at</th></tr></thead>
+        <tbody>${built.species.map((s) => {
+          const a = (sw.axes || {})[s] || {};
+          const vals = a.on ? W.axisValues(num(a.from, NaN), num(a.to, NaN), num(a.step, NaN)) : [];
+          const only = mechsWith(built.mechs, s);
+          return html`<tr key=${s}>
+            <td class="mono">${s}${!only.length ? html`<span class="hint" style=${{ color: "var(--warn)" }}>*</span>` : only.length < built.mechs.length ? html`<span class="hint">†</span>` : ""}</td>
+            <td><input type="checkbox" checked=${!!a.on} aria-label=${"Vary " + s}
+              onChange=${() => setAxis(s, { on: !a.on, from: a.from || first.y0[s] || "0", to: a.to || "", step: a.step || "" })} /></td>
+            <td><input class="input mono small-input" inputmode="decimal" disabled=${!a.on} value=${a.from || ""} aria-label=${"From " + s} onInput=${(e) => setAxis(s, { from: e.target.value })} /></td>
+            <td><input class="input mono small-input" inputmode="decimal" disabled=${!a.on} value=${a.to || ""} aria-label=${"To " + s} onInput=${(e) => setAxis(s, { to: e.target.value })} /></td>
+            <td><input class="input mono small-input" inputmode="decimal" disabled=${!a.on} value=${a.step || ""} aria-label=${"Step " + s} onInput=${(e) => setAxis(s, { step: e.target.value })} /></td>
+            <td class="n">${a.on ? (vals.length || "—") : ""}</td>
+            <td>${!a.on && html`<input class="input mono small-input" inputmode="decimal" value=${first.y0[s] ?? ""} aria-label=${"Held " + s}
+              onInput=${(e) => act.updDesign((dd) => ({ conds: (dd.conds || built.conds).map((c, j) => (j === 0 ? { ...c, y0: { ...c.y0, [s]: e.target.value } } : c)) }))} />`}</td>
+          </tr>`;
+        })}</tbody>
+      </table></div>
+      <div class="row">
+        <label class="field" style=${{ flex: "1 1 160px" }}><span>Measure the gap on</span>
+          <div class="chips">${b.common.map((s) => html`<${Chip} key=${s} label=${s} on=${b.compare.includes(s)}
+            onToggle=${() => setSw({ compare: b.compare.includes(s) ? b.compare.filter((x) => x !== s) : [...b.compare, s] })} />`)}</div></label>
+        <label class="field" style=${{ width: "110px" }}><span>Time points</span>
+          <input class="input mono" inputmode="numeric" value=${sw.nTime} onInput=${(e) => setSw({ nTime: e.target.value })} /></label>
+      </div>
+      ${b.bad.length ? html`<ul class="hint" style=${{ margin: 0, paddingLeft: "18px" }}>${b.bad.slice(0, 3).map((x, i) => html`<li key=${i}>${x}</li>`)}</ul>` : null}
+      ${SW.busy
+        ? html`<div class="field">
+            <div class="bar"><i style=${{ width: `${SW.progress ? Math.round((100 * SW.progress.done) / Math.max(1, SW.progress.total)) : 0}%` }}></i></div>
+            <span class="hint">${SW.progress ? `${SW.progress.done.toLocaleString()} of ${SW.progress.total.toLocaleString()}${SW.progress.ms > 2000 ? `, ${Math.round((SW.progress.ms / SW.progress.done) * (SW.progress.total - SW.progress.done) / 1000)} s left` : ""}` : "starting"}</span>
+            <button class="btn small" onClick=${SW.stop}>Stop</button>
+          </div>`
+        : html`<div class="row">
+            <button class="btn primary big" disabled=${!!b.bad.length} onClick=${() => SW.run(b.spec, built.mechs)}>Run the sweep</button>
+            ${b.n > 0 && !b.bad.length && html`<span class="hint">${b.n.toLocaleString()} runs × ${plural(built.mechs.length, "mechanism")} · ${etaText}</span>`}
+          </div>`}
+      ${SW.error && html`<p class="hint" style=${{ color: "var(--bad)" }}>${SW.error}</p>`}
+      <p class="hint">Every combination is simulated. Each species' step sets how finely that axis is walked; the run count above is the product, so halving a step doubles the work.</p>
+    </div>
+  </section>`;
+}
+
+/** Heatmap, marginal profiles and the best conditions, all from one finished sweep. */
+function SweepResultPanel({ S, act, built, SW }) {
+  const res = SW.res && SW.res.axes && SW.res.axes.length ? SW.res : null;
+  if (!res) {
+    return html`<section class="panel"><div class="plot-empty"><div>
+      <p>Set the ranges on the left and press <b>Run the sweep</b>.</p>
+      <p class="hint">Each grid point is scored by how far apart the mechanisms' predicted curves sit over the whole time course — the largest gap, as a percentage of the signal. The heatmap shows two species at a time, the profiles show what each species buys on its own, and the table lists the conditions worth running.</p>
+    </div></div></section>`;
+  }
+  const d = S.design, sw = { ...SWEEP_DEFAULTS, ...(d.sweep || {}) };
+  const setSw = (patch) => act.updDesign((dd) => ({ sweep: { ...SWEEP_DEFAULTS, ...(dd.sweep || {}), ...patch } }));
+  const t = tokens();
+  const values = useMemo(() => W.reduceSweep(res, { metric: sw.metric, scaleMode: sw.scaleMode, species: sw.compare, pair: sw.pair }),
+    [res, sw.metric, sw.scaleMode, sw.pair, (sw.compare || []).join(",")]);
+  const finite = [];
+  for (const v of values) if (Number.isFinite(v)) finite.push(v);
+  const unit = sw.scaleMode === "pct" ? "%" : "M";
+  const nAx = res.axes.length;
+  const xi = Math.min(sw.xi, nAx - 1);
+  const yi = nAx > 1 ? Math.min(sw.yi === xi ? (xi + 1) % nAx : sw.yi, nAx - 1) : -1;
+  const failed = res.failed.reduce((a, b) => a + b, 0);
+
+  const charts = [];
+  if (nAx >= 2) {
+    const sl = W.sliceGrid(res, values, xi, yi, sw.at || {});
+    charts.push(html`<${Plot} key="heat"
+      traces=${[{ type: "heatmap", x: sl.x, y: sl.y, z: sl.z, colorscale: "Viridis", colorbar: { title: { text: `gap (${unit})`, side: "right" }, thickness: 12 },
+        hovertemplate: `${res.axes[xi].species} %{x:.4g}<br>${res.axes[yi].species} %{y:.4g}<br>gap %{z:.3g}${unit}<extra></extra>` }]}
+      layout=${{ margin: { l: 62, r: 10, t: 10, b: 46 }, height: 330,
+        xaxis: { title: { text: `${res.axes[xi].species} (M)` }, gridcolor: t.grid },
+        yaxis: { title: { text: `${res.axes[yi].species} (M)` }, gridcolor: t.grid },
+        paper_bgcolor: "rgba(0,0,0,0)", plot_bgcolor: "rgba(0,0,0,0)", font: { color: t.ink } }}
+      label=${`Gap between the mechanisms across ${res.axes[xi].species} and ${res.axes[yi].species}`} />`);
+  } else {
+    const a = res.axes[0];
+    charts.push(html`<${Plot} key="line"
+      traces=${[{ x: a.values, y: Array.from(values), type: "scatter", mode: "lines+markers", line: { color: t.series[0], width: 2 } }]}
+      layout=${{ margin: { l: 62, r: 10, t: 10, b: 46 }, height: 300,
+        xaxis: { title: { text: `${a.species} (M)` }, gridcolor: t.grid },
+        yaxis: { title: { text: `gap (${unit})` }, gridcolor: t.grid },
+        paper_bgcolor: "rgba(0,0,0,0)", plot_bgcolor: "rgba(0,0,0,0)", font: { color: t.ink } }}
+      label=${`Gap between the mechanisms across ${a.species}`} />`);
+  }
+
+  const marg = W.marginals(res, values);
+  const margTraces = marg.map((m, i) => ({ x: m.values.map((v, k) => k / Math.max(1, m.values.length - 1)), y: m.best,
+    type: "scatter", mode: "lines", name: m.species, line: { color: t.series[i % t.series.length], width: 2 },
+    hovertemplate: `${m.species} %{customdata:.4g}: best gap %{y:.3g}${unit}<extra></extra>`, customdata: m.values }));
+
+  const top = W.topPoints(res, values, sw.top || 10);
+  const sel = sw.sel != null ? sw.sel : (top[0] && top[0].index);
+  const selPoint = sel != null ? W.pointAt(res.axes, sel) : null;
+  const curveTraces = [];
+  if (selPoint) {
+    const color = speciesColors(S, t);
+    const dash = ["solid", "dash", "dot", "dashdot"];
+    const y0 = { ...buildSweepSpec(S, built).fixed, ...selPoint };
+    built.mechs.forEach((m, mi) => {
+      let r = null;
+      try { r = D.simulateConditions(m.problem, m.params, [{ y0, volumeMl: 1, adds: [], tEnd: built.tEnd, times: D.evenTimes(built.tEnd, 200), measured: res.compare }])[0]; } catch { /* skip */ }
+      if (!r || r.failed) return;
+      for (const s of res.compare) {
+        if (!r[s]) continue;
+        curveTraces.push({ x: r.time, y: r[s], type: "scatter", mode: "lines", name: `${m.name} · ${s}`,
+          line: { color: color(s), width: 2, dash: dash[mi % dash.length] }, hovertemplate: `${m.name} ${s}: %{y:.4g}<extra></extra>` });
+      }
+    });
+  }
+
+  return html`<section class="panel">
+    <div class="panel-h"><h2>How far apart the mechanisms get</h2>
+      <span class="pill">${finite.length ? `${Math.min(...finite).toPrecision(2)} to ${Math.max(...finite).toPrecision(3)}${unit}` : "nothing finite"}</span>
+      ${failed ? html`<span class="pill warn">${failed} failed to simulate</span>` : null}</div>
+    <div class="panel-b">
+      <div class="row">
+        <label class="field" style=${{ width: "140px" }}><span>Gap</span>
+          <select class="input" value=${sw.metric} onChange=${(e) => setSw({ metric: e.target.value })}>
+            <option value="max">largest over the run</option><option value="rms">average over the run</option></select></label>
+        <label class="field" style=${{ width: "140px" }}><span>As</span>
+          <select class="input" value=${sw.scaleMode} onChange=${(e) => setSw({ scaleMode: e.target.value })}>
+            <option value="pct">% of the signal</option><option value="abs">concentration (M)</option></select></label>
+        ${res.pairs.length > 1 && html`<label class="field" style=${{ width: "190px" }}><span>Mechanisms</span>
+          <select class="input" value=${String(sw.pair)} onChange=${(e) => setSw({ pair: e.target.value === "best" || e.target.value === "worst" ? e.target.value : Number(e.target.value) })}>
+            <option value="best">the pair that differs most</option>
+            <option value="worst">the pair that differs least</option>
+            ${res.pairs.map((p, i) => html`<option key=${i} value=${i}>${built.mechs[p[0]].name} vs ${built.mechs[p[1]].name}</option>`)}
+          </select></label>`}
+      </div>
+      ${nAx >= 2 && html`<div class="row">
+        <label class="field" style=${{ width: "120px" }}><span>Across</span>
+          <select class="input" value=${String(xi)} onChange=${(e) => setSw({ xi: Number(e.target.value) })}>
+            ${res.axes.map((a, i) => html`<option key=${i} value=${i}>${a.species}</option>`)}</select></label>
+        <label class="field" style=${{ width: "120px" }}><span>Up</span>
+          <select class="input" value=${String(yi)} onChange=${(e) => setSw({ yi: Number(e.target.value) })}>
+            ${res.axes.map((a, i) => html`<option key=${i} value=${i} disabled=${i === xi}>${a.species}</option>`)}</select></label>
+        ${res.axes.map((a, i) => (i === xi || i === yi ? null : html`<label key=${i} class="field" style=${{ flex: "1 1 150px" }}>
+          <span>${a.species} = ${fmt(a.values[Math.min(a.values.length - 1, (sw.at || {})[i] || 0)], 4)}</span>
+          <input type="range" min="0" max=${a.values.length - 1} step="1" value=${(sw.at || {})[i] || 0}
+            onInput=${(e) => setSw({ at: { ...(sw.at || {}), [i]: Number(e.target.value) } })} /></label>`))}
+      </div>`}
+      ${charts}
+      <p class="hint">Brighter is further apart. ${nAx > 2 ? "The sliders fix the species not on the axes; the profiles below look across all of them at once." : ""}</p>
+
+      <h3 style=${{ margin: "14px 0 4px", fontSize: "0.95rem" }}>What each species buys</h3>
+      <${Plot} traces=${margTraces}
+        layout=${{ margin: { l: 62, r: 10, t: 10, b: 50 }, height: 260,
+          xaxis: { title: { text: "position along each species' range (low → high)" }, gridcolor: t.grid, tickformat: ".0%" },
+          yaxis: { title: { text: `best gap (${unit})` }, gridcolor: t.grid },
+          legend: { orientation: "h", y: -0.3 }, paper_bgcolor: "rgba(0,0,0,0)", plot_bgcolor: "rgba(0,0,0,0)", font: { color: t.ink } }}
+        label="Best separation reachable at each value of each varied species" />
+      <p class="hint">For each species, the biggest gap reachable at each of its values with the others free. A flat line means that species does not matter; a steep one means it is the knob worth turning.</p>
+
+      <h3 style=${{ margin: "14px 0 4px", fontSize: "0.95rem" }}>Conditions worth running</h3>
+      <div class="tablewrap"><table>
+        <thead><tr>${res.axes.map((a) => html`<th key=${a.species} class="n">${a.species}</th>`)}<th class="n">gap (${unit})</th><th></th></tr></thead>
+        <tbody>${top.map((p) => html`<tr key=${p.index} style=${{ background: p.index === sel ? "var(--accent-soft)" : "" }}>
+          ${res.axes.map((a) => html`<td key=${a.species} class="n mono">${fmt(p.y0[a.species], 4)}</td>`)}
+          <td class="n">${fmt(p.value, 3)}</td>
+          <td><button class="btn ghost small" onClick=${() => setSw({ sel: p.index })}>curves</button></td>
+        </tr>`)}</tbody>
+      </table></div>
+      <div class="row">
+        <button class="btn small" onClick=${() => {
+          const head = [...res.axes.map((a) => a.species), `gap_${sw.metric}_${sw.scaleMode}`];
+          const lines = [head.join(",")];
+          for (let i = 0; i < res.n; i++) {
+            const pt = W.pointAt(res.axes, i);
+            lines.push([...res.axes.map((a) => pt[a.species]), Number.isFinite(values[i]) ? values[i] : ""].join(","));
+          }
+          act.save("sweep.csv", lines.join("\n") + "\n");
+        }}>Download the whole grid</button>
+        ${selPoint && html`<button class="btn small" onClick=${() => {
+          const y0 = { ...buildSweepSpec(S, built).fixed, ...selPoint };
+          act.setDesign({ mode: "list", conds: [...built.conds, { name: String(built.conds.length + 1), y0: Object.fromEntries(Object.entries(y0).map(([k, v]) => [k, String(v)])) }] });
+          act.toast("Added to the listed runs.", "good");
+        }}>Keep this one as a run</button>`}
+      </div>
+      ${curveTraces.length ? html`<${Plot} traces=${curveTraces}
+        layout=${{ margin: { l: 58, r: 12, t: 24, b: 44 }, height: 280,
+          title: { text: Object.entries(selPoint).map(([s, v]) => `${s} ${fmt(v, 4)}`).join(", "), font: { size: 12, color: t.ink }, x: 0, xanchor: "left" },
+          xaxis: { title: { text: "time" }, gridcolor: t.grid }, yaxis: { title: { text: "concentration" }, gridcolor: t.grid },
+          legend: { orientation: "h", y: -0.26 }, paper_bgcolor: "rgba(0,0,0,0)", plot_bgcolor: "rgba(0,0,0,0)", font: { color: t.ink } }}
+        label="Predicted curves at the selected grid point" /> ` : null}
+    </div>
+  </section>`;
+}
+
+function DesignTab({ S, act, tick, SW }) {
   if (!designFitted(S).length) {
     return html`<section class="panel"><div class="plot-empty"><div>
       <p>Fit a mechanism on the Model tab first.</p>
@@ -1944,17 +2240,27 @@ function DesignTab({ S, act, tick }) {
     </div></div></section>`;
   }
   const built = buildDesign(S);
+  const sweeping = S.design.mode !== "list";
   return html`<div class="bench orders">
     <div class="col">
       <${DesignMechPanel} S=${S} act=${act} />
-      <${DesignCondPanel} S=${S} act=${act} built=${built} />
+      <section class="panel"><div class="panel-b"><div class="row">
+        <button class=${"btn small" + (sweeping ? "" : " on")} onClick=${() => act.setDesign({ mode: "list" })}>Runs I list</button>
+        <button class=${"btn small" + (sweeping ? " on" : "")} onClick=${() => act.setDesign({ mode: "sweep" })}>Sweep a grid</button>
+        <span class="hint">${sweeping ? "walk ranges of several species and see where the mechanisms part" : "type the runs out one by one"}</span>
+      </div></div></section>
+      ${sweeping
+        ? html`<${SweepSetupPanel} S=${S} act=${act} built=${built} SW=${SW} />`
+        : html`<${DesignCondPanel} S=${S} act=${act} built=${built} />`}
       <${DesignTimePanel} S=${S} act=${act} built=${built} />
       ${built.bad.length ? html`<section class="panel"><div class="panel-b">
         <ul class="hint" style=${{ margin: 0, paddingLeft: "18px" }}>${built.bad.map((b, i) => html`<li key=${i}>${b}</li>`)}</ul></div></section>` : null}
     </div>
     <div class="col">
-      <${DesignPlotPanel} S=${S} act=${act} built=${built} tick=${tick} />
-      <${DesignTablePanel} S=${S} act=${act} built=${built} />
+      ${sweeping
+        ? html`<${SweepResultPanel} S=${S} act=${act} built=${built} SW=${SW} />`
+        : html`<${DesignPlotPanel} S=${S} act=${act} built=${built} tick=${tick} />
+               <${DesignTablePanel} S=${S} act=${act} built=${built} />`}
     </div>
   </div>`;
 }
@@ -1999,6 +2305,7 @@ function App() {
 
   const R = useResults(S);
   const OR = useOrders(S, tab === "orders");
+  const SW = useSweep();
 
   if (!S) return html`<div class="plot-empty">Loading…</div>`;
 
@@ -2013,6 +2320,7 @@ function App() {
     setResults: (patch) => up((n) => { n.results = { ...n.results, ...patch }; }),
     setOrders: (patch) => up((n) => { n.orders = { ...n.orders, ...patch }; }),
     setDesign: (patch) => up((n) => { n.design = { ...n.design, ...patch }; }),
+    updDesign: (fn) => up((n) => { n.design = { ...n.design, ...fn(n.design) }; }),
     confirm: (text, yes, onYes) => setModal({ kind: "confirm", text, yes, onYes }),
     save: (name, data) => saveFile(name, data, toast),
     async addFiles(list) {
@@ -2295,7 +2603,7 @@ function App() {
       </div>`}
       ${tab === "results" && html`<${ResultsTab} S=${S} act=${act} tick=${tick} R=${R} />`}
       ${tab === "orders" && html`<${OrdersTab} S=${S} act=${act} tick=${tick} OR=${OR} />`}
-      ${tab === "design" && html`<${DesignTab} S=${S} act=${act} tick=${tick} />`}
+      ${tab === "design" && html`<${DesignTab} S=${S} act=${act} tick=${tick} SW=${SW} />`}
       <footer class="small muted" style=${{ marginTop: "24px", display: "flex", gap: "8px", flexWrap: "wrap", alignItems: "center" }}>
         <span>Web version of the <a href="https://gitlab.com/heingroup/re_add_modeler">RE-ADD Modeler</a> desktop app by Finn Bork (MIT license). The optimization methods are COPASI 4.48's own source code (Artistic License 2.0; Praxis routines LGPL), compiled to run in your browser; the model is simulated by this page. Your files never leave your computer.</span>
         <a class="btn ghost small" href=${SOURCE_URL}>Source code on GitHub</a>

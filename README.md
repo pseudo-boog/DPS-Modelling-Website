@@ -92,26 +92,39 @@ Settings and output:
   (an experiment with the by-product added can, via *charged*).
 
 ## Design (compare conditions)
-Simulates every fitted mechanism under starting conditions you type in, so you can see where their
-predictions part company. Plain batch runs: no re-additions, no search, no statistics.
+Simulates every fitted mechanism under conditions you choose and shows where their predictions part company.
+Plain batch runs: no re-additions, no statistics. Two ways to set the conditions.
 
-- **Conditions** is a table, one row per run, one column per species. Add rows by hand, or paste a block of
-  Python-style dicts and each `{ … }` becomes a run:
-  `c_dict1 = {"E": 0.5, "A": 0.5, "cat": 0.005, "L": 0.0}`. Species the paste names that are not already columns are
-  added.
-- **Anything can be charged**: every species of every selected mechanism, every column of the loaded runs, and
-  anything you name in the "Charge another species" box. A species no selected mechanism uses is marked `*` (charging
-  it changes nothing until a reaction acts on it); one only some mechanisms have is marked `†` — to the rest it is a
-  spectator, which is usually the point of charging it (free ligand against a mechanism in which ligand plays no part).
-- **Time course**: how long to run, how many samples, and whether they are spread evenly or placed where the
-  mechanisms differ most (greedy over a dense grid, no extra simulation). Pick which species to plot.
-- **Predictions**: one chart per run with the mechanisms overlaid (line style = mechanism, colour = species), or one
-  chart per species with the runs overlaid. Circles mark the sampling times.
-- **At the end of the run** tabulates each mechanism's final value per run and species, with the spread between them.
-  Download the predictions as CSV, or add the runs to the Data tab as blank time courses carrying the loading and
-  sampling times, ready to fill in after the experiment.
+**Runs I list** — a table, one row per run, one column per species. Add rows by hand, or paste a block of
+Python-style dicts and each `{ … }` becomes a run: `c_dict1 = {"E": 0.5, "A": 0.5, "cat": 0.005, "L": 0.0}`.
+Output is one chart per run with the mechanisms overlaid (line style = mechanism, colour = species), or one chart per
+species with the runs overlaid, plus a table of where each mechanism finishes and the spread between them.
 
-Everything recomputes as you type; `design.js` holds the maths and uses no DOM.
+**Sweep a grid** — give each species a from, a to and a step; every combination is simulated. The run count is the
+product of the axes and is shown live, so halving a step doubles the work; a sweep runs in a Web Worker
+(`sweep-worker.js`, falling back to the page) with progress, a time estimate and a Stop button. On the shipped
+example a 1,000-point grid over three species takes under a second for two mechanisms (~0.7 ms a point).
+
+Each grid point keeps one number: the gap between the mechanisms' predicted curves over the whole time course —
+largest or root-mean-square, as a percentage of the signal or in concentration, on whichever species you pick. With
+more than two mechanisms you can score the pair that differs most, the pair that differs least, or a named pair. The
+per-point gaps are stored, so changing metric, species or pair afterwards costs no simulation. Three views:
+
+- a **heatmap** of two species, with a slider for each other varied species to move through the slices;
+- a **profile per species**: the biggest gap reachable at each of its values with the others free. A flat line means
+  that species does not matter, a steep one means it is the knob worth turning — this is what keeps a sweep over
+  three or four species readable;
+- a **ranked table** of the best conditions, each openable as its predicted curves, keepable as a listed run, with
+  the whole grid downloadable as CSV.
+
+**Anything can be charged**: every species of every selected mechanism, every column of the loaded runs, and anything
+you name in the "Charge another species" box. A species no selected mechanism uses is marked `*` (charging it changes
+nothing until a reaction acts on it); one only some mechanisms have is marked `†` — to the rest it is a spectator,
+which is usually the point of charging it (free ligand against a mechanism in which ligand plays no part). The gap can
+only be measured on species every mechanism has.
+
+**Time course**: how long to run, how many samples, and whether they are spread evenly or placed where the mechanisms
+differ most. `design.js` holds the per-run maths and `sweep.js` the grid; neither uses the DOM.
 
 ### discriminate.js — not wired into the page
 The mechanism-discrimination maths built earlier lives in `discriminate.js` and nothing imports it, so it costs the
